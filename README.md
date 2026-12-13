@@ -158,7 +158,7 @@ The `--list-permissions` JSON includes:
 
 By default, MSAL requests the scopes implied by the enabled tools, and the tool surface is controlled by `--enabled-tools`, `--enabled-tools-file`, `--preset`, `--org-mode`, and `--read-only`.
 
-Enterprise and headless deployments can add a scope boundary with `--allowed-scopes` or `MS365_MCP_ALLOWED_SCOPES`. When configured, the server first computes the normal tool surface, then hides Graph tools whose required scopes are not covered by the allowlist. OAuth metadata and login flows request only the effective permissions for the tools that remain enabled.
+Enterprise and headless deployments can narrow the tool surface and the requested scopes with `--allowed-scopes` or `MS365_MCP_ALLOWED_SCOPES`. When configured, the server first computes the normal tool surface, then hides Graph tools whose required scopes are not covered by the allowlist. OAuth metadata and login flows request the effective permissions for the tools that remain enabled.
 
 ```bash
 npx @softeria/ms-365-mcp-server \
@@ -189,7 +189,7 @@ SharePoint supports two enterprise permission models:
 - Broad tenant scopes such as `Sites.Read.All`, `Sites.ReadWrite.All`, and `Sites.Manage.All`.
 - Microsoft Graph `Sites.Selected`, where SharePoint site access is granted to the app on specific site collections and Graph evaluates the signed-in user's own permissions at request time.
 
-The default org-mode behavior continues to request the broad SharePoint scopes used by existing deployments. Enterprises that want selected-site SharePoint access can set an allowlist containing `Sites.Selected` instead of broad `Sites.*.All` scopes. Direct site/list/item tools that target an explicit SharePoint site, and the `/drives/{drive-id}/...` item tools (list, get, upload, folder, move/rename, copy, versions) for drives of a granted site, can run with `Sites.Selected`; tenant-wide SharePoint discovery and search tools still require broad SharePoint scopes.
+The default org-mode behavior continues to request the broad SharePoint scopes used by existing deployments. Enterprises that want selected-site SharePoint access can set an allowlist containing `Sites.Selected` instead of broad `Sites.*.All` scopes. Direct site/list/item tools that target an explicit SharePoint site, and the `/drives/{drive-id}/...` item tools (list, get, upload, folder, move/rename, copy, versions) for drives of a granted site, can run with `Sites.Selected`; tenant-wide SharePoint discovery and search tools, and the site page tools (Microsoft documents only `Sites.Read.All` for pages), still require broad SharePoint scopes.
 
 ```bash
 npx @softeria/ms-365-mcp-server \
@@ -669,7 +669,7 @@ npx @softeria/ms-365-mcp-server --list-accounts
 
 ### Strict Account Pinning
 
-Headless stdio deployments can pin the local MSAL cache to one expected Microsoft account:
+Headless deployments that use the local MSAL cache can pin it to one expected Microsoft account:
 
 ```bash
 # Username matching is case-insensitive
@@ -687,11 +687,39 @@ Pinning is opt-in and local-MSAL only:
 - Supplying an empty pin value fails at startup instead of being ignored.
 - Username pins are compared case-insensitively; `homeAccountId` pins are exact.
 - If both pins are set, they must resolve to the same cached account.
-- Local stdio startup fails fast when the expected account is not in the token cache. Bootstrap by setting the pin, running `--login`, then starting the headless server.
+- When Graph calls use the local MSAL cache (stdio or `--http --trust-proxy-auth`, without BYOT or app mode), startup fails before listening if the expected account is not in that cache. Bootstrap by setting the pin, running `--login` with the same cache configuration, then starting the headless server.
 - Device-code and browser logins reject a missing or mismatched account before persisting the selected account or token cache.
 - Pinning collapses the effective MCP mode to single-account: the server does not advertise an `account` parameter and MCP instructions do not suggest account switching.
-- `--http`, `--obo`, and `MS365_MCP_OAUTH_TOKEN` use request-provided tokens for Graph calls, so account pins are warning-only in those modes. If HTTP auth tools are enabled, the pin still applies to those local MSAL helper flows.
+- Direct Graph bearer HTTP, OBO (`--obo`), and BYOT (`MS365_MCP_OAUTH_TOKEN`) do not use a local MSAL account for Graph calls, so pins do not guard those calls. If HTTP auth tools are enabled, the pin still applies to their local MSAL flows. App mode does not support account pins.
 - `--logout` clears all cached accounts, including the pinned account. For surgical cleanup, prefer `--remove-account <id>`.
+
+### Different Scopes per Account
+
+Every account in one server normally requests the same scopes. That breaks a mix such as a personal account next to a work account with shared mailboxes: Microsoft refuses `Mail.Read.Shared` and the other work-only scopes for personal accounts (`invalid_scope`), so in `--org-mode` the personal account can neither sign in nor get a token.
+
+`--account-allowed-scopes` (or `MS365_MCP_ACCOUNT_ALLOWED_SCOPES`) gives named accounts a narrower ceiling. It is a JSON object from an account (email or `homeAccountId`) to its scopes, as a space-separated string or an array:
+
+```bash
+SCOPES='User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite'
+
+# Sign each account in with the scopes it may hold
+npx @softeria/ms-365-mcp-server --org-mode --preset outlook,work \
+  --allowed-scopes "$SCOPES" --login                                   # me@outlook.com
+npx @softeria/ms-365-mcp-server --org-mode --preset outlook,work \
+  --allowed-scopes "$SCOPES Mail.Read.Shared Mail.Send.Shared" --login # me@contoso.com
+
+# Serve both; the personal account keeps to its own scopes
+npx @softeria/ms-365-mcp-server --org-mode --preset outlook,work \
+  --allowed-scopes "$SCOPES Mail.Read.Shared Mail.Send.Shared" \
+  --account-allowed-scopes "{\"me@outlook.com\": \"$SCOPES\"}"
+```
+
+- Tokens for a named account request only the server's scopes that its entry covers (`Mail.ReadWrite` covers `Mail.Read`, as in `--allowed-scopes`). The entry only narrows: a scope the server does not request is never added.
+- A tool none of whose scope sets fits the account is refused for that account before any Graph call, naming the missing scopes. The same tool still runs for other accounts.
+- The key `*` sets the ceiling for every account without an entry of its own, e.g. `{"*": "$SCOPES", "me@contoso.com": "$SCOPES Mail.Read.Shared Mail.Send.Shared"}`: accounts signed in later start on the narrower set.
+- Without a `*` entry, accounts that are not named keep every scope, so existing setups are unchanged. Keys match case-insensitively; malformed JSON or an entry without scopes fails at startup.
+- Sign-in is not per account: `--login` requests the server's scopes, so sign an account in with an `--allowed-scopes` that matches its entry, as above.
+- It applies to accounts in the local MSAL cache; bearer-token, OBO and app mode do not use those accounts.
 
 > **For MCP multiplexers (Legate, Governor):** Multi-account mode replaces the N-process pattern. Instead of spawning one server per account, a single instance handles all accounts via the `account` parameter, reducing tool duplication from N×110 to 110.
 
@@ -789,35 +817,36 @@ same tool results as before, except with `excludeResponse` (see below).
 
 - **File browser**, for `list-folder-files`: open folders, go back through the folder
   path, load more items and open files in the browser.
-- **Mail draft**, for `create-draft-email`, the reply, reply-all and forward drafts, and
-  their shared mailbox versions: the draft's subject, its recipients with every address
-  written out, and its body as the plain text Graph gives for it, which in practice writes
-  out link and image addresses. It has a Send button and a link to edit it in Outlook.
-  Ask for a draft to review a mail before it goes out; `send-mail` still sends straight away.
+- **Mail draft**, for `create-draft-email`, reply, reply-all and forward drafts and their
+  shared mailbox versions: review the saved subject, recipient addresses, plain-text body,
+  and attachment inventory (including inline attachments). The view shows names and
+  available metadata, not attachment contents.
 
-The views get their data through the host, which calls this server's tools again, so they
-need no network access of their own. A click on Send is the user's confirmation, so the
-view sends with `confirm: true`. The mail draft reads the draft itself when it opens, so it
-shows the draft as Graph has it rather than what the model's call returned. Before it sends,
-it reads the draft again: if the draft changed since it was shown, the view shows the new
-version and waits for another click. With `MS365_MCP_BODY_FORMAT=html` the view shows only
-Graph's 255-character preview of the body, and has no Send button.
+The views call existing tools through the host and need no network access of their own.
+The mail view reads the saved draft and lists its attachments in the selected mailbox and
+account. It follows continuation pages when pagination is enabled. A missing field, body
+excerpt (including with `MS365_MCP_BODY_FORMAT=html`), or incomplete attachment inventory
+is not treated as empty. Complete review and in-app Send need the matching draft-read,
+attachment-list, and draft-send tools to be available.
+
+The Send click supplies `confirm: true` only after re-reading the saved draft and its
+attachment inventory. If either changed, the view shows the new review and waits for
+another click. This is a freshness check, not an atomic conditional send. Direct mail tools
+and their confirmation requirements are unchanged.
+
+If the app cannot review the saved draft, use **Open in Outlook** when supported, or open
+Drafts in the mailbox named by the view. A shared mailbox link requires Outlook access to
+that mailbox. Manual Drafts instructions remain available while a read is pending.
 
 When the model passes `excludeResponse`, the tool's text answer is only `{"success":true}`,
 and the draft goes along as `structuredContent` for the view. The MCP Apps spec keeps
 `structuredContent` out of the model's context, but ChatGPT, and clients without MCP Apps
 that read it, give it to the model as well.
 
-A view only offers what this server registers. The Send button needs both
-`get-mail-message` and `send-draft-message` (for a shared mailbox,
-`get-shared-mailbox-message` and `send-shared-mailbox-draft`); when `--enabled-tools` or the
-allowed scopes leave one out, the mail draft has no Send button, and without the read tool
-it shows only the start of the body.
-
 - It has no effect with `--toon`, since the views read JSON results.
-- With `--discovery`, only tools published directly with `--eager-tools` show a view, and
-  the Send button needs its tools published too, e.g.
-  `--discovery --eager-tools create-draft-email,get-mail-message,send-draft-message`.
+- With `--discovery`, only tools published directly with `--eager-tools` show a view. To
+  review and send a saved draft, also publish its read, attachment list and Send tools, e.g.
+  `--discovery --eager-tools create-draft-email,get-mail-message,list-mail-attachments,send-draft-message`.
 
 ## CLI Options
 
@@ -888,9 +917,16 @@ When running as an MCP server, the following options can be used:
 --toon            (experimental) Enable TOON output format for 30-60% token reduction
 --blob-output     File download tools answer an MCP EmbeddedResource with the file instead of
                   base64 JSON in a text block (see MS365_MCP_BLOB_OUTPUT below)
+--structured-output (experimental) Read-only tools declare their response schema as outputSchema and
+                  answer the body as structuredContent too (see MS365_MCP_STRUCTURED_OUTPUT below)
 --discovery       Dynamic tool discovery: loads tools on demand to reduce initial token usage (see "Dynamic Tool Discovery" above)
 --enable-mcp-apps (experimental) Show the interactive MCP Apps views, a OneDrive/SharePoint file browser
-                  and a mail draft view with a Send button, in hosts that support them (see "MCP Apps" above)
+                  and a mail draft review, in hosts that support them (see "MCP Apps" above)
+--strict-params   Reject tool calls containing unrecognized parameters with an MCP tool error instead
+                  of silently dropping them (off by default). An OData option the tool lacks ($ names
+                  such as $format) is refused either way. Equivalent env var: MS365_MCP_STRICT_PARAMS=true
+--default-timezone <zone> IANA time zone (e.g. Europe/Zurich) that calendar tools return times in when
+                  a call has no timezone parameter (default: UTC). Equivalent env var: MS365_MCP_DEFAULT_TIMEZONE
 --public-url <url> Public base URL for OAuth when behind a reverse proxy (see Open WebUI section and docs/deployment.md)
 ```
 
@@ -911,6 +947,7 @@ Environment variables:
 - `MS365_MCP_MANAGED_IDENTITY=system|<client id>`: Use the host's managed identity in app mode, instead of an app registration
 - `MS365_MCP_OUTPUT_FORMAT=toon`: Enable TOON output format (alternative to --toon flag)
 - `MS365_MCP_ENABLE_MCP_APPS=true|1`: Show the MCP Apps views (alternative to --enable-mcp-apps; see "MCP Apps" above)
+- `MS365_MCP_STRICT_PARAMS=true|1`: Reject tool calls that pass unrecognized parameters with an MCP tool error (`isError: true`) instead of silently dropping them and executing the request without them (alternative to `--strict-params`; default: off). Valid OData options, kebab-case path aliases, and flattened body fields are still accepted.
 - `MS365_MCP_MAX_TOP=<n>`: Hard cap for Graph `$top` / `top` on list requests (positive integer). When the model passes a larger value, the server clamps it to `n` so responses stay smaller. Example: `MS365_MCP_MAX_TOP=15`
 - `MS365_MCP_MAX_PAGES=<n>`: Maximum number of pages followed when a tool is called with `fetchAllPages: true` (positive integer, default `100`). Bounds memory and latency for large result sets.
 - `MS365_MCP_MAX_ITEMS=<n>`: Maximum number of items accumulated when `fetchAllPages: true` (positive integer, default `10000`). Pagination stops after a whole page reaches this count, so the result can exceed the cap.
@@ -918,7 +955,9 @@ Environment variables:
 - `MS365_MCP_ALLOW_PAGINATION=0|false|no`: Disable multi-page following entirely. When set, the `fetchAllPages` parameter is not advertised on tools, and any request that still passes it returns only the first page (default: pagination enabled).
 - `MS365_MCP_BLOB_OUTPUT=true|1`: File download tools (`download-bytes`, `get-mail-message-mime`, `get-shared-mailbox-message-mime`, `get-mail-attachment-content`, `get-shared-mailbox-attachment-content`) answer a short JSON text block (`name`, `contentType`, `size`) and an MCP `EmbeddedResource` with `BlobResourceContents` (`uri`, `mimeType`, `blob`) instead of base64 JSON in text. The `uri`'s last segment is the optional `fileName` argument. Default: off. Alternative to the --blob-output flag.
 - `MS365_MCP_BLOB_MAX_BYTES=<n>`: With blob output on, the largest file a download tool reads (positive integer, default `5242880`). The server stops reading past it and answers an error naming the limit.
+- `MS365_MCP_STRUCTURED_OUTPUT=true|1`: Read-only Graph tools (GET, and the `readOnly` POST queries) declare the Graph operation's success-response schema as their MCP `outputSchema`, and answer the body as `structuredContent` next to the text block. For clients that only call tools with a declared output schema, such as code-execution hosts that type a tool result for a script. The schema is the published one rebuilt two object levels deep (a list result types every property it hands back directly and names the complex ones as open objects), with every property optional and nullable, unknown keys allowed and no description text, so `$select`, paging, `excludeResponse` and a Graph body that diverges from the spec all still validate. Tools whose result is not the Graph body declare none: file downloads, `$value` and `/content` paths, `returnDownloadUrl`, and anything with a custom `Accept`. No effect with `--toon`. Default: off, and then nothing about any tool or result changes. Alternative to the --structured-output flag.
 - `MS365_MCP_BODY_FORMAT=html`: Return email bodies as HTML instead of plain text (default: text)
+- `MS365_MCP_DEFAULT_TIMEZONE=<zone>`: IANA time zone, e.g. `Europe/Zurich`, that calendar tools return times in when a call has no `timezone` (alternative to --default-timezone). It applies to every tool that takes `timezone` and only to the times in the response; a `timezone` in the call still wins, and `graph-batch` sub-requests are not covered. Default: UTC. Names are case-sensitive, and the server refuses to start on one that is not an IANA `Area/Location` name or `UTC` (Windows names such as `W. Europe Standard Time` are not accepted here).
 - `MS365_MCP_OBO_ALLOWED_TENANTS=<ids>` / `MS365_MCP_OBO_ALLOWED_USERS=<ids>`: With `--obo`, only callers whose token `tid` (tenant id) / `oid` (user object id) is listed may use the server; others get 403 before any On-Behalf-Of exchange. Comma or space separated; unset = everyone. The claims are read without verifying the signature, which Entra verifies during the exchange, so a token that lies about them still gets no Graph token. A token Entra rejects at the exchange (bad signature, expired, wrong audience, consent needed) gets 401 with a `WWW-Authenticate` challenge so the client signs in again
 - `MS365_MCP_READ_MAIL_TEXT_MAX_CHARS=<n>`: Largest result `read-mail-text` returns, in characters (default `80000`). A larger result is refused whole, naming the largest messages, rather than cut (see Reading Mail as Clean Text below)
 - `MS365_MCP_MESSAGE_SIGNOFF_PREFIX=<text>`: Signoff prepended to outgoing messages so recipients can tell they were agent-sent, e.g. `🤖`. Default: none. CLI equivalent: `--message-signoff-prefix <text>` (see Message Signoff below)
@@ -973,16 +1012,25 @@ reserved: a body's own `⟦ ⟧` appear as `[ ]`, so text cannot pose as a marke
 Everything else — signatures, footers, whitespace, repeated links — is left as
 the message has it. `get-mail-message` returns the raw body.
 
-- `messageIds` (up to 20, one `$batch`), or `folderId` with optional `top`
-  (max 20), `filter` or `search`.
+- `messageIds` (up to 20, one `$batch`), or `search` or `filter` across all
+  folders, or `folderId` (that folder only, not its subfolders) with optional
+  `top` (max 20), `filter`, `orderby`, `search` or `skiptoken`. Without
+  `orderby`, Graph returns `filter` matches oldest first (`search` orders
+  newest first).
 - Each message is cut to `maxChars` characters, default 3,000 (marked
   `truncated`): a page of 20 then fits the result limit, and a typical message
   is whole. Ticket systems that repeat their history in every update put the
   newest entry first, so the cut keeps it. Pass a larger `maxChars` (up to
   300,000; a raw body beyond that is cleaned only that far) for the whole of a
   long message; `get-mail-message` has the raw body.
-- Returns `[{ id, from, to, cc, subject, received, hasAttachments, text, chars, truncated }]`;
-  an unknown id comes back as `{ id, error }`.
+- `to` and `cc` keep the first `maxRecipients` addresses each, default 10 (up
+  to 500; 0 lists none), so mail to a distribution list does not fill the
+  result with names. `toMore` and `ccMore`, present only when addresses were
+  left out, say how many; `get-mail-message` with `select` gives them all.
+- Returns `[{ id, from, to, toMore?, cc, ccMore?, subject, received, hasAttachments, text, chars, truncated }]`,
+  or `{ messages, more: true, "@odata.nextLink" }` when Graph reports further
+  matches (pass `@odata.nextLink` as `skiptoken` for the next page); an unknown
+  id comes back as `{ id, error }`.
 - A result over `MS365_MCP_READ_MAIL_TEXT_MAX_CHARS` (default 80,000) is refused
   whole with the largest messages listed, so the agent narrows the query instead
   of silently getting part of it.
@@ -1362,7 +1410,7 @@ Protocol v1:
 - Stderr is captured and truncated in sanitized errors. Stdin and stdout payloads are never logged by the server.
 - Token-cache payloads can be large; wrappers should handle at least 256 KB values.
 
-Normal stateless HTTP Graph requests do not use local auth-cache storage. In HTTP mode, command storage is skipped at startup and per request unless local auth tools are explicitly enabled or a local account command such as `--login`, `--verify-login`, `--list-accounts`, `--select-account`, or `--logout` is used.
+HTTP with `--trust-proxy-auth` loads the configured command cache before listening when it uses the shared local MSAL account. Direct Graph bearer HTTP, OBO, BYOT, and app mode do not need that cache for Graph calls. Explicit local auth tools (`--enable-auth-tools`) and local account commands such as `--login`, `--verify-login`, `--list-accounts`, `--select-account`, and `--logout` still use the configured cache for their local MSAL flows.
 
 ## Azure Key Vault Integration
 

@@ -19,6 +19,8 @@ vi.mock('../src/generated/client.js', async () => {
     id: z.string().optional(),
     createdDateTime: z.string().optional(),
     subject: z.string().nullish(),
+    // Named like an OData option, which list-mail-messages below declares
+    filter: z.string().nullish(),
     categories: z.array(z.string()).nullish(),
     body: z
       .object({
@@ -38,6 +40,13 @@ vi.mock('../src/generated/client.js', async () => {
     api: {
       endpoints: [
         {
+          alias: 'list-mail-messages',
+          method: 'get',
+          path: '/me/messages',
+          description: 'List messages.',
+          parameters: [{ name: 'filter', wireName: '$filter', type: 'Query', schema: z.string() }],
+        },
+        {
           alias: 'create-draft-email',
           method: 'post',
           path: '/me/messages',
@@ -52,6 +61,24 @@ vi.mock('../src/generated/client.js', async () => {
           parameters: [
             { name: 'messageId', type: 'Path', schema: z.string() },
             { name: 'body', type: 'Body', schema: messageSchema },
+          ],
+        },
+        {
+          alias: 'reply-mail-message',
+          method: 'post',
+          path: '/me/messages/:messageId/reply',
+          description: 'Reply to a message.',
+          parameters: [
+            { name: 'messageId', type: 'Path', schema: z.string() },
+            {
+              name: 'body',
+              type: 'Body',
+              // PascalCase, as in the generated client
+              schema: z.object({
+                Message: messageSchema.nullish(),
+                Comment: z.string().nullish(),
+              }),
+            },
           ],
         },
       ],
@@ -87,6 +114,12 @@ describe('Flattened body field fallback (issue #569)', () => {
     return JSON.parse(options.body);
   }
 
+  it('merges a flattened field named like an OData option instead of refusing it', async () => {
+    const handler = getToolHandler('create-draft-email');
+    await handler({ subject: 'Hello', filter: 'x' });
+    expect(sentBody()).toEqual({ subject: 'Hello', filter: 'x' });
+  });
+
   it('merges flattened message fields and nests the body field (issue #569 repro)', async () => {
     const handler = getToolHandler('create-draft-email');
 
@@ -101,6 +134,24 @@ describe('Flattened body field fallback (issue #569)', () => {
       body: { contentType: 'text', content: 'Hi there' },
       toRecipients: [{ emailAddress: { address: 'user@example.com' } }],
     });
+  });
+
+  // `message` is the start of :messageId. It comes first, so the placeholder is still
+  // unfilled when it is looked at: it must not be taken for a path param
+  it('does not take a param that only starts a path placeholder for a path param', async () => {
+    const logger = (await import('../src/logger.js')).default;
+    const handler = getToolHandler('reply-mail-message');
+    const message = { toRecipients: [{ emailAddress: { address: 'user@example.com' } }] };
+
+    await handler({ message, Comment: 'Thanks', messageId: 'm1' });
+
+    const call = (mockGraphClient.graphRequest as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(call[0]).toBe('/me/messages/m1/reply');
+    expect(sentBody()).toEqual({ Comment: 'Thanks' });
+    const info = (logger.info as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+    const warn = (logger.warn as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+    expect(info.filter((m) => m.startsWith('Path param fallback'))).toEqual([]);
+    expect(warn.filter((m) => m.includes('Dropping unrecognized parameter'))).toHaveLength(1);
   });
 
   it('builds the body entirely from flattened fields when no body param is passed', async () => {

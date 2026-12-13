@@ -54,18 +54,23 @@ describe('CLI Module', () => {
     vi.clearAllMocks();
     commanderMocks.mockCommand.opts.mockReturnValue({ file: 'test.xlsx' });
     delete process.env.MS365_MCP_ALLOWED_SCOPES;
+    delete process.env.MS365_MCP_ACCOUNT_ALLOWED_SCOPES;
     delete process.env.MS365_MCP_USER_FIELDS;
     delete process.env.MS365_MCP_EXTRA_SCOPES;
     delete process.env.MS365_MCP_EXPECTED_USERNAME;
     delete process.env.MS365_MCP_EXPECTED_HOME_ACCOUNT_ID;
     delete process.env.MS365_MCP_AUTH_CACHE_COMMAND;
     delete process.env.MS365_MCP_BLOB_OUTPUT;
+    delete process.env.MS365_MCP_STRUCTURED_OUTPUT;
+    delete process.env.MS365_MCP_STRICT_PARAMS;
+    delete process.env.MS365_MCP_DEFAULT_TIMEZONE;
     delete process.env.ENABLED_TOOLS;
     delete process.env.ENABLED_TOOLS_FILE;
   });
 
   afterEach(() => {
     delete process.env.MS365_MCP_ALLOWED_SCOPES;
+    delete process.env.MS365_MCP_ACCOUNT_ALLOWED_SCOPES;
     delete process.env.MS365_MCP_USER_FIELDS;
     delete process.env.MS365_MCP_EXTRA_SCOPES;
     delete process.env.MS365_MCP_EXPECTED_USERNAME;
@@ -74,6 +79,9 @@ describe('CLI Module', () => {
     delete process.env.MS365_MCP_HTTP_LOCAL_FILE_TOOLS;
     delete process.env.MS365_MCP_ENABLE_MCP_APPS;
     delete process.env.MS365_MCP_BLOB_OUTPUT;
+    delete process.env.MS365_MCP_STRUCTURED_OUTPUT;
+    delete process.env.MS365_MCP_STRICT_PARAMS;
+    delete process.env.MS365_MCP_DEFAULT_TIMEZONE;
     delete process.env.ENABLED_TOOLS;
     delete process.env.ENABLED_TOOLS_FILE;
   });
@@ -133,6 +141,33 @@ describe('CLI Module', () => {
         commanderMocks.mockCommand.opts.mockReturnValue({ discovery: true, eagerTools });
         expect(() => parseArgs()).toThrow('non-empty exact tool names');
       }
+    });
+  });
+
+  describe('--default-timezone', () => {
+    it('folds the flag into the env var, over a value already there', () => {
+      process.env.MS365_MCP_DEFAULT_TIMEZONE = 'Asia/Tokyo';
+      commanderMocks.mockCommand.opts.mockReturnValue({ defaultTimezone: ' Europe/Zurich ' });
+      parseArgs();
+      expect(process.env.MS365_MCP_DEFAULT_TIMEZONE).toBe('Europe/Zurich');
+    });
+
+    it('refuses to start on a zone that is not an IANA name, from the flag or the env var', () => {
+      commanderMocks.mockCommand.opts.mockReturnValue({ defaultTimezone: 'Central Europe' });
+      expect(() => parseArgs()).toThrow('not an IANA time zone name');
+
+      commanderMocks.mockCommand.opts.mockReturnValue({});
+      process.env.MS365_MCP_DEFAULT_TIMEZONE = 'W. Europe Standard Time';
+      expect(() => parseArgs()).toThrow('not an IANA time zone name');
+    });
+
+    it('refuses an empty flag but takes an empty env var as unset', () => {
+      commanderMocks.mockCommand.opts.mockReturnValue({ defaultTimezone: ' ' });
+      expect(() => parseArgs()).toThrow('--default-timezone was provided but is empty');
+
+      commanderMocks.mockCommand.opts.mockReturnValue({});
+      process.env.MS365_MCP_DEFAULT_TIMEZONE = '';
+      expect(() => parseArgs()).not.toThrow();
     });
   });
 
@@ -213,6 +248,30 @@ describe('CLI Module', () => {
       expect(parseArgs().enableMcpApps).toBeUndefined();
     });
 
+    it('should parse --strict-params from CLI options', () => {
+      commanderMocks.mockCommand.opts.mockReturnValue({ strictParams: true });
+
+      expect(parseArgs().strictParams).toBe(true);
+    });
+
+    it.each(['true', '1'])(
+      'should enable --strict-params from MS365_MCP_STRICT_PARAMS=%s',
+      (value) => {
+        process.env.MS365_MCP_STRICT_PARAMS = value;
+        commanderMocks.mockCommand.opts.mockReturnValue({});
+
+        expect(parseArgs().strictParams).toBe(true);
+      }
+    );
+
+    it('should leave --strict-params off by default and when MS365_MCP_STRICT_PARAMS=false', () => {
+      commanderMocks.mockCommand.opts.mockReturnValue({});
+      expect(parseArgs().strictParams).toBeUndefined();
+
+      process.env.MS365_MCP_STRICT_PARAMS = 'false';
+      expect(parseArgs().strictParams).toBeUndefined();
+    });
+
     it('should fold --blob-output into MS365_MCP_BLOB_OUTPUT', () => {
       commanderMocks.mockCommand.opts.mockReturnValue({ blobOutput: true });
 
@@ -227,6 +286,22 @@ describe('CLI Module', () => {
       parseArgs();
 
       expect(process.env.MS365_MCP_BLOB_OUTPUT).toBeUndefined();
+    });
+
+    it('should fold --structured-output into MS365_MCP_STRUCTURED_OUTPUT', () => {
+      commanderMocks.mockCommand.opts.mockReturnValue({ structuredOutput: true });
+
+      parseArgs();
+
+      expect(process.env.MS365_MCP_STRUCTURED_OUTPUT).toBe('true');
+    });
+
+    it('should leave MS365_MCP_STRUCTURED_OUTPUT unset without --structured-output', () => {
+      commanderMocks.mockCommand.opts.mockReturnValue({});
+
+      parseArgs();
+
+      expect(process.env.MS365_MCP_STRUCTURED_OUTPUT).toBeUndefined();
     });
 
     it('should use MS365_MCP_ALLOWED_SCOPES as a fallback', () => {
@@ -287,6 +362,38 @@ describe('CLI Module', () => {
 
       expect(result.blockedTools).toBe('^(send-mail)$');
       expect(process.exit).not.toHaveBeenCalled();
+    });
+
+    it('should use MS365_MCP_ACCOUNT_ALLOWED_SCOPES as a fallback', () => {
+      process.env.MS365_MCP_ACCOUNT_ALLOWED_SCOPES = '{"me@outlook.com": "User.Read"}';
+      commanderMocks.mockCommand.opts.mockReturnValue({});
+
+      const result = parseArgs();
+
+      expect(result.accountAllowedScopes).toBe('{"me@outlook.com": "User.Read"}');
+      expect(process.exit).not.toHaveBeenCalled();
+    });
+
+    it('should prefer CLI account allowed scopes over the environment', () => {
+      process.env.MS365_MCP_ACCOUNT_ALLOWED_SCOPES = '{"a@example.com": "User.Read"}';
+      commanderMocks.mockCommand.opts.mockReturnValue({
+        accountAllowedScopes: '{"b@example.com": "Mail.Read"}',
+      });
+
+      const result = parseArgs();
+
+      expect(result.accountAllowedScopes).toBe('{"b@example.com": "Mail.Read"}');
+    });
+
+    it('should fail closed when account allowed scopes are not a JSON object', () => {
+      commanderMocks.mockCommand.opts.mockReturnValue({ accountAllowedScopes: 'User.Read' });
+
+      parseArgs();
+
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining('MS365_MCP_ACCOUNT_ALLOWED_SCOPES')
+      );
+      expect(process.exit).toHaveBeenCalledWith(1);
     });
 
     it('should parse --extra-scopes from CLI options', () => {

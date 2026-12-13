@@ -14,11 +14,13 @@
  * conditions so both call sites apply them identically.
  */
 import logger from '../logger.js';
+import { getDefaultTimezone } from './default-timezone.js';
 
 /** The query contract fields of an endpoints.json entry. */
 export interface QueryParamConfig {
   queryParams?: readonly string[];
   maxTop?: number;
+  defaultSelect?: string;
 }
 
 /** False when the endpoint's `queryParams` leaves out `bareName` (bare, lowercase). */
@@ -27,6 +29,11 @@ export function isQueryParamSupported(
   bareName: string
 ): boolean {
   return config?.queryParams?.some((name) => name.toLowerCase() === bareName) ?? true;
+}
+
+/** A parameter name in the form isQueryParamSupported takes: no leading $, lowercase. */
+function bareQueryName(name: string): string {
+  return name.replace(/^\$/, '').toLowerCase();
 }
 
 /**
@@ -110,8 +117,16 @@ const TOP_SENTENCES: readonly Sentence[] = [
   'Page size (Graph $top).',
   'Start small (e.g. 5–15) so responses fit the model context; raise only if needed.',
   ['Use $select to return fewer fields per item.', 'select'],
-  'For more rows, use @odata.nextLink from the response instead of a very large $top.',
 ];
+
+// fetchAllPages sends every request with the caller's $top, so a small one means many
+// requests and reaches the page cap sooner (#893).
+function getTopParamDescription(config?: QueryParamConfig): string {
+  const moreRows = paginationAllowed()
+    ? "For every row, use fetchAllPages; $top is then each page's size, not a limit, so raise it to need fewer requests."
+    : 'For more rows, use @odata.nextLink from the response instead of a very large $top.';
+  return `${describeWith(TOP_SENTENCES, config)} ${moreRows}`;
+}
 
 const SKIP_SENTENCES: readonly Sentence[] = [
   'Items to skip for pagination.',
@@ -137,7 +152,7 @@ export function isSkiptokenApplicable(
   if (tool.method.toUpperCase() !== 'GET') return false;
   if (config?.queryParams) return isQueryParamSupported(config, 'skiptoken');
   for (const name of paramNames) {
-    if (COLLECTION_QUERY_PARAMS.has(name.replace(/^\$/, '').toLowerCase())) return true;
+    if (COLLECTION_QUERY_PARAMS.has(bareQueryName(name))) return true;
   }
   return false;
 }
@@ -159,10 +174,12 @@ export const CONFIRM_PARAM_DESCRIPTION =
   'When the gate is on, calls without confirm: true return { error: "confirmation_required" } without touching user data.';
 
 export const IF_MATCH_PARAM_DESCRIPTION =
-  'Optional ETag for a conditional update. Use the ETag from the list item read (with includeHeaders=true); if it is stale, Graph returns 412 and does not apply the update.';
+  'Optional ETag for a conditional write. Use the ETag from your last read of the same item (the eTag field, or the ETag response header when includeHeaders=true); if it is stale, Graph returns 412 and does not apply the change.';
 
-export const TIMEZONE_PARAM_DESCRIPTION =
-  'IANA timezone name (e.g., "America/New_York", "Europe/London", "Asia/Tokyo") for calendar event times. If not specified, times are returned in UTC.';
+export function getTimezoneParamDescription(): string {
+  const zone = getDefaultTimezone() ?? 'UTC';
+  return `IANA timezone name (e.g., "America/New_York", "Europe/London", "Asia/Tokyo") for calendar event times. If not specified, times are returned in ${zone}.`;
+}
 
 export const EXPAND_EXTENDED_PROPERTIES_PARAM_DESCRIPTION =
   'When true, expands singleValueExtendedProperties on each event. Use this to retrieve custom extended properties (e.g., sync metadata) stored on calendar events.';
@@ -189,24 +206,23 @@ export function getAccountParamDescription(accountNames: string[]): string {
   );
 }
 
+// The text sits on every GET tool, single items included, and a missing queryParams
+// reads as "takes everything", so an option is only named when the tool's own
+// parameters ($select and select alike) have it too.
 export function getFetchAllPagesParamDescription(
   maxPages: number,
-  config?: QueryParamConfig
+  config?: QueryParamConfig,
+  paramNames?: Iterable<string>
 ): string {
-  const narrowing = ['filter', 'search']
-    .filter((option) => isQueryParamSupported(config, option))
+  const names = paramNames && new Set([...paramNames].map(bareQueryName));
+  const narrowing = ['select', 'filter']
+    .filter((option) => isQueryParamSupported(config, option) && (names?.has(option) ?? true))
     .map((option) => `$${option}`)
     .join('/');
-  const advice = isQueryParamSupported(config, 'top')
-    ? `Prefer a small $top first, then paginate${narrowing ? ` or narrow with ${narrowing}` : ''}.`
-    : narrowing && `Narrow with ${narrowing} first.`;
-  return [
-    `Follow @odata.nextLink and merge up to ${maxPages} pages into one response.`,
-    'Can return enormous payloads—only when the user explicitly needs a full export.',
-    advice,
-  ]
-    .filter(Boolean)
-    .join(' ');
+  return (
+    `Follow @odata.nextLink and merge up to ${maxPages} pages into one response. ` +
+    `Use when the answer needs every item (totals, grouping)${narrowing ? `, always with ${narrowing}` : ''}: the merge can be large.`
+  );
 }
 
 /** The shared description text for a bare OData param name, worded for this endpoint. */
@@ -220,13 +236,15 @@ export function getODataParamDescription(
     case 'search':
       return describeWith(SEARCH_SENTENCES, config);
     case 'select':
-      return SELECT_PARAM_DESCRIPTION;
+      return config?.defaultSelect
+        ? `${SELECT_PARAM_DESCRIPTION}. Defaults to ${config.defaultSelect}; a value replaces that list, e.g. id,webLink,body.`
+        : SELECT_PARAM_DESCRIPTION;
     case 'expand':
       return describeWith(EXPAND_SENTENCES, config);
     case 'orderby':
       return ORDERBY_PARAM_DESCRIPTION;
     case 'top':
-      return describeWith(TOP_SENTENCES, config);
+      return getTopParamDescription(config);
     case 'skip':
       return describeWith(SKIP_SENTENCES, config);
     case 'count':

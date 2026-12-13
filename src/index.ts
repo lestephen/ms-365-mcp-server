@@ -4,6 +4,7 @@ import { loadEnvFile } from './load-env.js';
 import { parseArgs } from './cli.js';
 import logger from './logger.js';
 import AuthManager, { buildAllowedScopeDiagnostics, resolveAuthScopes } from './auth.js';
+import { parseAccountAllowedScopes } from './lib/account-allowed-scopes.js';
 import MicrosoftGraphServer from './server.js';
 import {
   getExpectedAccountInertWarning,
@@ -96,7 +97,11 @@ async function main(): Promise<void> {
       }
     }
 
-    const useLocalAuthStorage = !args.appMode && shouldUseLocalAuthStorage(args);
+    // Same test as the AuthManager constructor: an empty token is no token
+    const useLocalAuthStorage = shouldUseLocalAuthStorage(
+      args,
+      Boolean(process.env.MS365_MCP_OAUTH_TOKEN)
+    );
     const storage = await createTokenCacheStorage({
       allowCommandStorage: useLocalAuthStorage,
       logProvider: useLocalAuthStorage,
@@ -107,7 +112,11 @@ async function main(): Promise<void> {
         expectedUsername: args.expectedUsername,
         expectedHomeAccountId: args.expectedHomeAccountId,
       },
-      { storage, appMode: args.appMode }
+      {
+        storage,
+        appMode: args.appMode,
+        accountAllowedScopes: parseAccountAllowedScopes(args.accountAllowedScopes),
+      }
     );
     if (useLocalAuthStorage) {
       await authManager.loadTokenCache();

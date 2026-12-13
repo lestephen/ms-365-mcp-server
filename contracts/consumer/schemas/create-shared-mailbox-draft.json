@@ -446,9 +446,23 @@
       },
       "additionalProperties": true
     },
+    "select": {
+      "description": "Comma-separated fields to return, e.g. id,subject,from,receivedDateTime",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
     "userId": {
       "type": "string",
-      "description": "Value for the 'userId' path segment. Pass it under the name 'userId', not as 'id'. Use the 'id' field of the user object as returned by Microsoft Graph."
+      "description": "Value for the 'userId' path segment. Pass it under the name 'userId', not as 'id'. Use the user's userPrincipalName (such as anna@contoso.com) or the 'id' field of the user object."
     },
     "includeHeaders": {
       "description": "Include response headers (including ETag) in the response metadata",

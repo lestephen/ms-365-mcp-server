@@ -18,6 +18,26 @@ describe('buildMcpServerInstructions', () => {
     expect(s).toContain('$filter');
   });
 
+  it('points whole-collection reads at fetchAllPages only while pagination is on', () => {
+    const before = process.env.MS365_MCP_ALLOW_PAGINATION;
+    try {
+      delete process.env.MS365_MCP_ALLOW_PAGINATION;
+      const on = buildMcpServerInstructions({ ...baseCtx, discovery: false });
+      expect(on).toContain(
+        'when the answer needs every item, use fetchAllPages, still with $select/$filter'
+      );
+      expect(on).toContain('A response with @odata.nextLink is not the whole collection.');
+
+      process.env.MS365_MCP_ALLOW_PAGINATION = 'false';
+      const off = buildMcpServerInstructions({ ...baseCtx, discovery: false });
+      expect(off).not.toContain('fetchAllPages');
+      expect(off).toContain('A response with @odata.nextLink is not the whole collection.');
+    } finally {
+      if (before === undefined) delete process.env.MS365_MCP_ALLOW_PAGINATION;
+      else process.env.MS365_MCP_ALLOW_PAGINATION = before;
+    }
+  });
+
   it('adds read-only line when readOnly', () => {
     const s = buildMcpServerInstructions({ ...baseCtx, discovery: false, readOnly: true });
     expect(s).toContain('read-only');
@@ -33,6 +53,16 @@ describe('buildMcpServerInstructions', () => {
 
       const readOnly = buildMcpServerInstructions({ ...baseCtx, discovery, readOnly: true });
       expect(readOnly).not.toContain('Graph puts comment into an HTML body');
+    }
+  );
+
+  it.each([false, true])(
+    'warns about tools that are not enabled only under a tool filter (discovery=%s)',
+    (discovery) => {
+      const filtered = buildMcpServerInstructions({ ...baseCtx, discovery, toolsFiltered: true });
+      expect(filtered).toContain('if a description mentions a tool that is not available here');
+      const all = buildMcpServerInstructions({ ...baseCtx, discovery });
+      expect(all).not.toContain('Tools are filtered');
     }
   );
 
