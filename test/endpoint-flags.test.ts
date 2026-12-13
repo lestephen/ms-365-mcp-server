@@ -212,6 +212,156 @@ describe('per-tool behavior on the real tool surface', () => {
     expect(url).toContain('$skiptoken=next-page');
   });
 
+  it('names the query options a tool supports when it rejects one', async () => {
+    const result = await registered('list-channel-messages').handler({
+      teamId: 't1',
+      channelId: 'c1',
+      select: 'id',
+    });
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      error: 'invalid_query_parameter',
+      parameter: '$select',
+      supported: ['$top', '$expand', '$skiptoken'],
+    });
+  });
+
+  // Graph's own limits: GET /teams/{id}/channels takes $filter and $select only,
+  // GET /teams/{id}/members $filter, $select and $top. Graph answers others with a 400.
+  it.each([
+    ['list-team-channels', { teamId: 't1', top: 20 }, '$top', ['$filter', '$select']],
+    [
+      'list-team-members',
+      { teamId: 't1', search: 'jane' },
+      '$search',
+      ['$top', '$filter', '$select', '$skiptoken'],
+    ],
+  ])(
+    'refuses %s options Graph does not support, naming the ones it does',
+    async (name, args, parameter, supported) => {
+      const result = await registered(name).handler(args);
+      expect(JSON.parse(result.content[0].text)).toMatchObject({
+        error: 'invalid_query_parameter',
+        parameter,
+        supported,
+      });
+      expect(graphClient.graphRequest).not.toHaveBeenCalled();
+    }
+  );
+
+  it('sends the options list-team-members supports to Graph', async () => {
+    await registered('list-team-members').handler({
+      teamId: 't1',
+      top: 5,
+      select: 'id,displayName',
+    });
+    const url = vi.mocked(graphClient.graphRequest).mock.calls[0][0];
+    const sent = new URLSearchParams(url.slice(url.indexOf('?') + 1));
+    expect(sent.get('$top')).toBe('5');
+    expect(sent.get('$select')).toBe('id,displayName');
+  });
+
+  it('names plain query params without $ in the hint, and accepts them as named', async () => {
+    const viewDelta = registered('list-calendar-view-delta').handler;
+    const result = await viewDelta({ select: 'id' });
+    const { supported } = JSON.parse(result.content[0].text);
+    expect(supported).toEqual(['startDateTime', 'endDateTime', '$skiptoken']);
+
+    // The names exactly as the hint gave them must reach Graph
+    await viewDelta({
+      [supported[0]]: '2026-01-01T00:00:00Z',
+      [supported[1]]: '2026-01-08T00:00:00Z',
+      [supported[2]]: 'next-page',
+    });
+    const url = vi.mocked(graphClient.graphRequest).mock.calls[0][0];
+    const sent = new URLSearchParams(url.slice(url.indexOf('?') + 1));
+    expect([...sent.keys()].sort()).toEqual(['$skiptoken', 'endDateTime', 'startDateTime']);
+    expect(sent.get('startDateTime')).toBe('2026-01-01T00:00:00Z');
+  });
+
+  // Graph gets the spec's name, so an option declared in extraQueryParams keeps its $
+  it.each([
+    ['create-draft-email', { body: { subject: 's' } }],
+    [
+      'get-excel-used-range',
+      { driveId: 'd', driveItemId: 'i', workbookWorksheetId: 'w' } as Record<string, unknown>,
+    ],
+  ])('sends select on %s as $select', async (name, args) => {
+    await registered(name).handler({ ...args, select: 'id' });
+    const url = vi.mocked(graphClient.graphRequest).mock.calls[0][0];
+    expect(new URLSearchParams(url.slice(url.indexOf('?') + 1)).get('$select')).toBe('id');
+  });
+
+  it('refuses an OData option the spec leaves out of a tool, by its spec name', async () => {
+    const result = await registered('get-mail-message-mime').handler({ messageId: 'm', top: 5 });
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      error: 'invalid_query_parameter',
+      parameter: '$top',
+    });
+    expect(graphClient.graphRequest).not.toHaveBeenCalled();
+  });
+
+  it('refuses skiptoken on a tool that does not page', async () => {
+    const result = await registered('get-mail-message-mime').handler({
+      messageId: 'm',
+      skiptoken: 'next',
+    });
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      error: 'invalid_query_parameter',
+      parameter: '$skiptoken',
+    });
+    expect(graphClient.graphRequest).not.toHaveBeenCalled();
+  });
+
+  it('treats an empty OData option the tool lacks as unset', async () => {
+    await registered('get-mail-message-mime').handler({ messageId: 'm', top: '' });
+    const url = vi.mocked(graphClient.graphRequest).mock.calls[0][0];
+    expect(url).not.toContain('top');
+  });
+
+  it('matches a plain query param in any case and sends the spec name', async () => {
+    await registered('list-calendar-view-delta').handler({
+      startdatetime: '2026-01-01T00:00:00Z',
+      ENDDATETIME: '2026-01-08T00:00:00Z',
+    });
+    const url = vi.mocked(graphClient.graphRequest).mock.calls[0][0];
+    const sent = new URLSearchParams(url.slice(url.indexOf('?') + 1));
+    expect([...sent.keys()].sort()).toEqual(['endDateTime', 'startDateTime']);
+  });
+
+  it('refuses a double $ instead of taking it for an OData option', async () => {
+    const result = await registered('list-chats').handler({ $$top: 5 });
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      error: 'invalid_query_parameter',
+      parameter: '$$top',
+    });
+    expect(graphClient.graphRequest).not.toHaveBeenCalled();
+  });
+
+  // No spec declares $format, so it is refused under the name the caller gave
+  it.each(['$format', '$Format'])('refuses %s, a $ option no spec declares', async (name) => {
+    const result = await registered('get-meeting-transcript-content').handler({
+      onlineMeetingId: 'm',
+      callTranscriptId: 't',
+      [name]: 'text/vtt',
+    });
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      error: 'invalid_query_parameter',
+      parameter: name,
+    });
+    expect(graphClient.graphRequest).not.toHaveBeenCalled();
+  });
+
+  it('treats an empty $ option no spec declares as unset', async () => {
+    await registered('get-meeting-transcript-content').handler({
+      onlineMeetingId: 'm',
+      callTranscriptId: 't',
+      $format: '',
+    });
+    const url = vi.mocked(graphClient.graphRequest).mock.calls[0][0];
+    expect(url).not.toContain('format');
+  });
+
   it('rejects $select on list-todo-tasks before calling Graph, and still sends $orderby', async () => {
     const tasks = registered('list-todo-tasks').handler;
     const result = await tasks({ todoTaskListId: 'l1', select: 'id,title' });
@@ -255,6 +405,81 @@ describe('per-tool behavior on the real tool surface', () => {
     expect(options?.headers).toMatchObject({ 'If-Match': '"item-etag,1"' });
   });
 
+  it.each(['upload-file-content', 'create-upload-session', 'move-rename-onedrive-item'])(
+    'surfaces If-Match for %s in registration and discovery',
+    (toolName) => {
+      expect(
+        Object.keys(registered(toolName).shape).find((name) => name.toLowerCase() === 'if-match')
+      ).toBeDefined();
+
+      const entry = buildToolsRegistry(false, true).get(toolName);
+      expect(entry).toBeDefined();
+      const discovered = describeToolSchema(entry!.tool, entry!.config).parameters.find(
+        (param) => param.name.toLowerCase() === 'if-match'
+      );
+      expect(discovered).toMatchObject({
+        in: 'Header',
+        required: false,
+        schema: { type: 'string' },
+      });
+    }
+  );
+
+  it('forwards the file ETag as an If-Match header on a base64 file upload', async () => {
+    await registered('upload-file-content').handler({
+      driveId: 'drive-1',
+      driveItemId: 'root:/docs/a.txt:',
+      body: Buffer.from('hello').toString('base64'),
+      'If-Match': '"file-etag,3"',
+      confirm: true,
+    });
+
+    const [, options] = vi.mocked(graphClient.graphRequest).mock.calls[0];
+    expect(options?.headers).toMatchObject({
+      'If-Match': '"file-etag,3"',
+      'Content-Type': 'application/octet-stream',
+    });
+    expect(Buffer.isBuffer(options?.body)).toBe(true);
+  });
+
+  it('forwards the file ETag as an If-Match header when creating an upload session', async () => {
+    await registered('create-upload-session').handler({
+      driveId: 'drive-1',
+      driveItemId: 'root:/docs/a.txt:',
+      body: { item: { '@microsoft.graph.conflictBehavior': 'replace' } },
+      'If-Match': '"file-etag,3"',
+      confirm: true,
+    });
+
+    const [, options] = vi.mocked(graphClient.graphRequest).mock.calls[0];
+    expect(options?.headers).toMatchObject({ 'If-Match': '"file-etag,3"' });
+  });
+
+  it('forwards the file ETag as an If-Match header when renaming or moving a drive item', async () => {
+    await registered('move-rename-onedrive-item').handler({
+      driveId: 'drive-1',
+      driveItemId: 'item-1',
+      body: { name: 'renamed.txt' },
+      'If-Match': '"file-etag,3"',
+      confirm: true,
+    });
+
+    const [, options] = vi.mocked(graphClient.graphRequest).mock.calls[0];
+    expect(options?.headers).toMatchObject({ 'If-Match': '"file-etag,3"' });
+  });
+
+  it('sends no If-Match header on a file upload when none is given', async () => {
+    await registered('upload-file-content').handler({
+      driveId: 'drive-1',
+      driveItemId: 'root:/docs/a.txt:',
+      body: Buffer.from('hello').toString('base64'),
+      confirm: true,
+    });
+
+    const [, options] = vi.mocked(graphClient.graphRequest).mock.calls[0];
+    expect(options?.headers).not.toHaveProperty('If-Match');
+  });
+
   it.each([
     [{ search: '*' }, 'search=*'],
     [{ search: ' " * " ' }, 'search=*'],
@@ -279,5 +504,183 @@ describe('per-tool behavior on the real tool surface', () => {
     expect(decodeURIComponent(vi.mocked(graphClient.graphRequest).mock.calls[0][0])).toContain(
       '$search='
     );
+  });
+
+  const NON_INDEXED = 'HonorNonIndexedQueriesWarningMayFailRandomly';
+
+  function preferSent(call = -1): string[] {
+    const [, options] = vi.mocked(graphClient.graphRequest).mock.calls.at(call)!;
+    return (options?.headers?.Prefer ?? '').split(', ');
+  }
+
+  // A value for every path param of a generated path such as /sites/:siteId/lists/:listId
+  function placeholders(path: string): Record<string, string> {
+    return Object.fromEntries(
+      [...path.matchAll(/:([a-zA-Z][a-zA-Z0-9]*)/g)].map((m) => [m[1], 'x'])
+    );
+  }
+
+  it('lists site pages through the sitePage cast', async () => {
+    const siteId = 'contoso.sharepoint.com,1111,2222';
+    await registered('list-sharepoint-site-pages').handler({
+      siteId,
+      filter: "promotionKind eq 'newsPost'",
+      top: 5,
+    });
+    const url = vi.mocked(graphClient.graphRequest).mock.calls[0][0];
+    expect(url.split('?')[0]).toBe(`/sites/${encodeURIComponent(siteId)}/pages/graph.sitePage`);
+    const query = new URLSearchParams(url.split('?')[1]);
+    expect(query.get('$filter')).toBe("promotionKind eq 'newsPost'");
+    expect(query.get('$top')).toBe('5');
+  });
+
+  it('reads a site page through the sitePage cast', async () => {
+    const siteId = 'contoso.sharepoint.com,1111,2222';
+    await registered('get-sharepoint-site-page').handler({
+      siteId,
+      baseSitePageId: 'p1',
+      expand: 'canvasLayout',
+    });
+    expect(vi.mocked(graphClient.graphRequest).mock.calls[0][0]).toBe(
+      `/sites/${encodeURIComponent(siteId)}/pages/p1/graph.sitePage?$expand=canvasLayout`
+    );
+  });
+
+  it('lets exactly the SharePoint list item tools filter on a column with no index', async () => {
+    const registry = buildToolsRegistry(false, true);
+    const sending: string[] = [];
+    const unreached: string[] = [];
+    for (const call of server.registerTool.mock.calls) {
+      const name = call[0] as string;
+      const tool = registry.get(name)?.tool;
+      const { shape } = (call[1] as { inputSchema: { shape: object } }).inputSchema;
+      if (!tool || !('filter' in shape)) continue;
+      vi.mocked(graphClient.graphRequest).mockClear();
+      await registered(name).handler({ ...placeholders(tool.path), filter: "id eq 'x'" });
+      if (vi.mocked(graphClient.graphRequest).mock.calls.length === 0) unreached.push(name);
+      else if (preferSent().includes(NON_INDEXED)) sending.push(name);
+    }
+    // A tool that never reached Graph was not checked
+    expect(unreached).toEqual([]);
+    expect(sending.sort()).toEqual(['list-drive-list-items', 'list-sharepoint-site-list-items']);
+  });
+
+  it.each([
+    ['list-sharepoint-site-list-items', { siteId: 's1', listId: 'l1' }],
+    ['list-drive-list-items', { driveId: 'd1' }],
+  ])(
+    'asks Graph to run a non-indexed query on %s only with $filter or $orderby',
+    async (name, ids) => {
+      vi.stubEnv('MS365_MCP_BODY_FORMAT', 'text');
+      const { handler } = registered(name);
+      const prefer = async (params: Record<string, unknown>) => {
+        vi.mocked(graphClient.graphRequest).mockClear();
+        await handler({ ...ids, ...params });
+        expect(graphClient.graphRequest).toHaveBeenCalledOnce();
+        return preferSent();
+      };
+
+      expect(await prefer({ expand: 'fields' })).not.toContain(NON_INDEXED);
+      // Graph reads Prefer as a list, so the body format it already carries stays
+      expect(await prefer({ filter: "fields/Status eq 'Approved'" })).toEqual([
+        'outlook.body-content-type="text"',
+        NON_INDEXED,
+      ]);
+      expect(await prefer({ $orderby: 'fields/Status' })).toContain(NON_INDEXED);
+      // Neither of these filters or sorts
+      expect(await prefer({ filter: ' ', orderby: [] })).not.toContain(NON_INDEXED);
+
+      vi.stubEnv('MS365_MCP_BODY_FORMAT', 'html');
+      expect(await prefer({ filter: "fields/Status eq 'Approved'" })).toEqual([NON_INDEXED]);
+    }
+  );
+
+  it('keeps asking for the non-indexed query on each page of fetchAllPages', async () => {
+    const page = (body: object) => ({ content: [{ type: 'text', text: JSON.stringify(body) }] });
+    vi.mocked(graphClient.graphRequest)
+      .mockResolvedValueOnce(
+        page({
+          value: [{ id: '1' }],
+          '@odata.nextLink':
+            'https://graph.microsoft.com/v1.0/drives/d1/list/items?$filter=fields%2fStatus+eq+%27Approved%27&$skiptoken=abc',
+        })
+      )
+      .mockResolvedValueOnce(page({ value: [{ id: '2' }] }));
+
+    const result = await registered('list-drive-list-items').handler({
+      driveId: 'd1',
+      filter: "fields/Status eq 'Approved'",
+      fetchAllPages: true,
+    });
+
+    const calls = vi.mocked(graphClient.graphRequest).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1][0]).toContain('$skiptoken=abc');
+    expect(preferSent(0)).toContain(NON_INDEXED);
+    expect(preferSent(1)).toContain(NON_INDEXED);
+    expect(JSON.parse(result.content[0].text).value).toHaveLength(2);
+  });
+
+  it('asks for the non-indexed query on a skiptoken page that repeats the filter', async () => {
+    await registered('list-drive-list-items').handler({
+      driveId: 'd1',
+      filter: "fields/Status eq 'Approved'",
+      skiptoken: 'https://graph.microsoft.com/v1.0/drives/d1/list/items?$top=2&$skiptoken=abc',
+    });
+    expect(vi.mocked(graphClient.graphRequest).mock.calls[0][0]).toContain('$skiptoken=abc');
+    expect(preferSent()).toContain(NON_INDEXED);
+  });
+
+  // Checked against Graph on a document library. The column tools ignore $top, $filter,
+  // $orderby and $search and return every column. List items ignore $search. Everything
+  // else left out here is a 400, bar $count on content types, whose shared description
+  // is about mail (as on list-rooms). Site pages: $skip and $search are a 400, $expand on
+  // the list is left out because canvasLayout would bring every page's content.
+  it.each([
+    ['list-sharepoint-site-pages', ['select', 'filter', 'orderby', 'top', 'skiptoken']],
+    ['get-sharepoint-site-page', ['select', 'expand']],
+    ['get-drive-list', ['select', 'expand']],
+    ['get-drive-item-list-item', ['select', 'expand']],
+    ['list-drive-list-columns', ['select', 'expand']],
+    ['list-sharepoint-site-columns', ['select', 'expand']],
+    ['list-drive-list-items', ['select', 'expand', 'filter', 'orderby', 'top', 'skiptoken']],
+    [
+      'list-sharepoint-site-list-items',
+      ['select', 'expand', 'filter', 'orderby', 'top', 'skiptoken'],
+    ],
+    [
+      'list-sharepoint-site-content-types',
+      ['select', 'expand', 'filter', 'orderby', 'top', 'skiptoken'],
+    ],
+    [
+      'list-sharepoint-list-content-types',
+      ['select', 'expand', 'filter', 'orderby', 'top', 'skiptoken'],
+    ],
+  ])('offers only the query options Graph honours on %s', async (name, honoured) => {
+    const all = [
+      'select',
+      'expand',
+      'filter',
+      'orderby',
+      'top',
+      'skip',
+      'count',
+      'search',
+      'skiptoken',
+    ];
+    const { shape, handler } = registered(name);
+    expect(all.filter((option) => option in shape)).toEqual(honoured);
+
+    const entry = buildToolsRegistry(false, true).get(name)!;
+    const discovered = describeToolSchema(entry.tool, entry.config).parameters.map((p) => p.name);
+    expect(all.filter((option) => discovered.includes(option))).toEqual(honoured);
+
+    // One that is left out is refused here, not sent
+    const result = await handler({ ...placeholders(entry.tool.path), skip: 1 });
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      error: 'invalid_query_parameter',
+      parameter: '$skip',
+    });
+    expect(graphClient.graphRequest).not.toHaveBeenCalled();
   });
 });

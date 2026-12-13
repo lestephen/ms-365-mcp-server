@@ -43,8 +43,14 @@
       "singleValueExtendedProperties"
     ],
     "microsoft.graph.team": ["members"],
-    "microsoft.graph.todoTask": ["attachments", "checklistItems", "extensions", "linkedResources"],
-    "microsoft.graph.todoTaskList": ["extensions"],
+    "microsoft.graph.todoTask": [
+      "attachments",
+      "checklistItems",
+      "extensions",
+      "linkedResources",
+      "singleValueExtendedProperties"
+    ],
+    "microsoft.graph.todoTaskList": ["extensions", "singleValueExtendedProperties"],
     "microsoft.graph.workbookRangeFormat": ["borders", "fill", "font", "protection"]
   },
   "drop": {

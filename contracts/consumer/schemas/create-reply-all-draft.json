@@ -467,6 +467,20 @@
       },
       "additionalProperties": true
     },
+    "select": {
+      "description": "Comma-separated fields to return, e.g. id,subject,from,receivedDateTime. Defaults to id,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey; a value replaces that list, e.g. id,webLink,body.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
     "messageId": {
       "type": "string",
       "description": "Value for the 'messageId' path segment. Pass it under the name 'messageId', not as 'id'. Use the 'id' field of the message object as returned by Microsoft Graph."

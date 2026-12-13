@@ -79,14 +79,14 @@ function makeEndpoint(overrides: Partial<any> = {}) {
     description: 'Test tool',
     requestFormat: 'json' as const,
     parameters: [
-      { name: 'filter', type: 'Query', schema: z.string().optional() },
-      { name: 'search', type: 'Query', schema: z.string().optional() },
-      { name: 'select', type: 'Query', schema: z.string().optional() },
-      { name: 'orderby', type: 'Query', schema: z.string().optional() },
-      { name: 'expand', type: 'Query', schema: z.string().optional() },
-      { name: 'count', type: 'Query', schema: z.boolean().optional() },
-      { name: 'top', type: 'Query', schema: z.number().optional() },
-      { name: 'skip', type: 'Query', schema: z.number().optional() },
+      { name: 'filter', wireName: '$filter', type: 'Query', schema: z.string().optional() },
+      { name: 'search', wireName: '$search', type: 'Query', schema: z.string().optional() },
+      { name: 'select', wireName: '$select', type: 'Query', schema: z.string().optional() },
+      { name: 'orderby', wireName: '$orderby', type: 'Query', schema: z.string().optional() },
+      { name: 'expand', wireName: '$expand', type: 'Query', schema: z.string().optional() },
+      { name: 'count', wireName: '$count', type: 'Query', schema: z.boolean().optional() },
+      { name: 'top', wireName: '$top', type: 'Query', schema: z.number().optional() },
+      { name: 'skip', wireName: '$skip', type: 'Query', schema: z.number().optional() },
     ],
     response: z.any(),
     ...overrides,
@@ -1829,8 +1829,8 @@ describe('graph-tools', () => {
         alias: 'get-thing',
         path: '/me/thing',
         parameters: [
-          { name: 'select', type: 'Query', schema: z.string().optional() },
-          { name: 'expand', type: 'Query', schema: z.string().optional() },
+          { name: 'select', wireName: '$select', type: 'Query', schema: z.string().optional() },
+          { name: 'expand', wireName: '$expand', type: 'Query', schema: z.string().optional() },
         ],
       });
 
@@ -2056,9 +2056,9 @@ describe('graph-tools', () => {
         alias: 'items-delta',
         path: '/sites/:siteId/lists/:listId/items/delta()',
         parameters: [
-          { name: 'select', type: 'Query', schema: z.string().optional() },
-          { name: 'expand', type: 'Query', schema: z.string().optional() },
-          { name: 'top', type: 'Query', schema: z.number().optional() },
+          { name: 'select', wireName: '$select', type: 'Query', schema: z.string().optional() },
+          { name: 'expand', wireName: '$expand', type: 'Query', schema: z.string().optional() },
+          { name: 'top', wireName: '$top', type: 'Query', schema: z.number().optional() },
         ],
       });
 
@@ -2986,7 +2986,7 @@ describe('graph-tools', () => {
         path: '/me/messages/:messageId',
         parameters: [
           { name: 'messageId', type: 'Path', schema: z.string() },
-          { name: 'select', type: 'Query', schema: z.string().optional() },
+          { name: 'select', wireName: '$select', type: 'Query', schema: z.string().optional() },
         ],
       });
       const config = makeConfig({
@@ -4207,7 +4207,7 @@ describe('graph-tools', () => {
           async (_url: string, init: { headers: Record<string, string>; body: ArrayBuffer }) => {
             ranges.push(init.headers['Content-Range']);
             uploaded += init.body.byteLength;
-            return new Response(null, { status: 202 });
+            return new Response(null, { status: uploaded === size ? 201 : 200 });
           }
         )
       );
@@ -5149,6 +5149,75 @@ describe('graph-tools', () => {
       expect(result.isError).toBe(true);
       const payload = JSON.parse(result.content[0].text);
       expect(payload.error).toMatch(/not found/i);
+    });
+
+    // Normal registration types fetchAllPages as a boolean, but execute-tool takes any
+    // value, and a string "true" used to read as off: one page came back as the list (#893)
+    it('execute-tool refuses a string fetchAllPages instead of reading one page', async () => {
+      mockEndpoints.push(makeEndpoint());
+      mockEndpointsJson = [makeConfig()];
+      const graphClient = createMockGraphClient([
+        {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                value: [{ id: '1' }],
+                '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/messages?$skip=1',
+              }),
+            },
+          ],
+        },
+        { content: [{ type: 'text', text: JSON.stringify({ value: [{ id: '2' }] }) }] },
+      ]);
+      const server = createMockServer();
+      const { registerDiscoveryTools } = await loadModule();
+      registerDiscoveryTools(server as any, graphClient as any);
+      const execute = server.tools.get('execute-tool')!.handler;
+
+      const refused = await execute({
+        tool_name: 'test-tool',
+        parameters: { fetchAllPages: 'true' },
+      });
+      expect(refused.isError).toBe(true);
+      expect(JSON.parse(refused.content[0].text)).toMatchObject({
+        error: 'invalid_query_parameter',
+        parameter: 'fetchAllPages',
+      });
+      expect(graphClient.graphRequest).not.toHaveBeenCalled();
+
+      const merged = await execute({ tool_name: 'test-tool', parameters: { fetchAllPages: true } });
+      expect(JSON.parse(merged.content[0].text).value).toEqual([{ id: '1' }, { id: '2' }]);
+    });
+
+    // confirm belongs to destructive tools and expandExtendedProperties to calendar ones, so
+    // on this GET they stay with the parameter loop, which has always skipped them
+    it('execute-tool checks only the on/off controls the tool takes', async () => {
+      mockEndpoints.push(makeEndpoint());
+      mockEndpointsJson = [makeConfig()];
+      const graphClient = createMockGraphClient();
+      const server = createMockServer();
+      const { registerDiscoveryTools } = await loadModule();
+      registerDiscoveryTools(server as any, graphClient as any);
+      const execute = server.tools.get('execute-tool')!.handler;
+
+      const headers = await execute({
+        tool_name: 'test-tool',
+        parameters: { includeHeaders: 'true' },
+      });
+      expect(JSON.parse(headers.content[0].text)).toMatchObject({ parameter: 'includeHeaders' });
+
+      const passed = await execute({
+        tool_name: 'test-tool',
+        parameters: {
+          confirm: 'yes',
+          expandExtendedProperties: 'true',
+          fetchAllPages: '',
+          excludeResponse: null,
+        },
+      });
+      expect(passed.isError).toBeFalsy();
+      expect(graphClient.graphRequest).toHaveBeenCalledTimes(1);
     });
   });
 

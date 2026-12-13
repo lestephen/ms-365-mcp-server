@@ -11,6 +11,7 @@ if (!globalThis.File) (globalThis as any).File = Blob;
 const { api, schemas } = await import('../src/generated/client.js');
 const { api: betaApi } = await import('../src/generated/client-beta.js');
 const { generatedPathFor, UTILITY_TOOLS } = await import('../src/graph-tools.js');
+const { specQueryOptions } = await import('../src/lib/query-parameter-schema.js');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,6 +36,7 @@ interface Endpoint {
   llmTip?: string;
   queryParams?: string[];
   extraQueryParams?: Record<string, Record<string, unknown>>;
+  defaultSelect?: string;
   maxTop?: number;
   nameFilter?: boolean;
   mentionShorthand?: boolean;
@@ -43,6 +45,7 @@ interface Endpoint {
   descriptionOverride?: string;
   deltaToken?: boolean;
   plainSearch?: boolean;
+  honorNonIndexedQueries?: boolean;
 }
 
 const endpoints: Endpoint[] = JSON.parse(
@@ -121,8 +124,10 @@ function bodyParamProblems(e: Partial<Endpoint> & { toolName: string }): string[
     if (RESERVED_PARAM_NAMES.has(name.toLowerCase()) || pathParams.includes(name.toLowerCase())) {
       problems.push(`${label}: the name is already taken`);
     }
-    if (param.type !== 'string' && param.type !== 'integer') {
-      problems.push(`${label}: type ${JSON.stringify(param.type)} is not string or integer`);
+    if (param.type !== 'string' && param.type !== 'integer' && param.type !== 'stringArray') {
+      problems.push(
+        `${label}: type ${JSON.stringify(param.type)} is not string, integer or stringArray`
+      );
     }
     if (typeof param.description !== 'string' || param.description.trim() === '') {
       problems.push(`${label}: no description`);
@@ -139,6 +144,29 @@ function bodyParamProblems(e: Partial<Endpoint> & { toolName: string }): string[
     const key = JSON.stringify(param.target);
     if (targets.has(key)) problems.push(`${label}: another param fills ${key}`);
     targets.add(key);
+
+    if (param.type === 'stringArray') {
+      // Optional, and on a key fixedBody does not hold: left out, the body goes out as it is
+      if (param.required) problems.push(`${label}: a stringArray param is optional`);
+      const target = Array.isArray(param.target) ? param.target : [];
+      const parent =
+        target.length === 1
+          ? { found: true, value: e.fixedBody as unknown }
+          : resolveTarget(e.fixedBody, target.slice(0, -1));
+      const last = target[target.length - 1];
+      if (
+        !parent.found ||
+        typeof last !== 'string' ||
+        parent.value === null ||
+        typeof parent.value !== 'object' ||
+        Array.isArray(parent.value)
+      ) {
+        problems.push(`${label}: target ${key} is not a key of an object in fixedBody`);
+      } else if (Object.prototype.hasOwnProperty.call(parent.value, last)) {
+        problems.push(`${label}: target ${key} is already in fixedBody`);
+      }
+      continue;
+    }
 
     const leaf = resolveTarget(e.fixedBody, param.target);
     if (!leaf.found) {
@@ -317,6 +345,7 @@ describe('endpoints.json validation', () => {
     });
 
     const text = { target: ['q'], type: 'string', required: true, description: 'Query.' };
+    const list = { target: ['f'], type: 'stringArray', description: 'Fields.' };
     it.each([
       ['bodyParams with no fixedBody', { bodyParams: { q: text } }],
       ['a target missing from fixedBody', { fixedBody: { a: '' }, bodyParams: { q: text } }],
@@ -355,6 +384,22 @@ describe('endpoints.json validation', () => {
       ],
       ['a name the runtime already reads', { fixedBody: { q: '' }, bodyParams: { account: text } }],
       [
+        'a stringArray param on a key fixedBody already holds',
+        { fixedBody: { q: '', f: [] }, bodyParams: { f: { ...list, target: ['f'] } } },
+      ],
+      [
+        'a stringArray param under a parent missing from fixedBody',
+        { fixedBody: { q: '' }, bodyParams: { f: { ...list, target: ['a', 'f'] } } },
+      ],
+      [
+        'a stringArray param at an array index',
+        { fixedBody: { a: [''] }, bodyParams: { f: { ...list, target: ['a', 1] } } },
+      ],
+      [
+        'a required stringArray param',
+        { fixedBody: { q: '' }, bodyParams: { f: { ...list, required: true } } },
+      ],
+      [
         'two params on one leaf',
         { fixedBody: { q: '' }, bodyParams: { q: text, other: { ...text, required: false } } },
       ],
@@ -373,6 +418,7 @@ describe('endpoints.json validation', () => {
           bodyParams: {
             s: { target: ['a', 0, 'q', 's'], type: 'string', required: true, description: 'S.' },
             n: { target: ['a', 0, 'n'], type: 'integer', minimum: 1, description: 'N.' },
+            f: { target: ['a', 0, 'f'], type: 'stringArray', description: 'F.' },
           },
         })
       ).toEqual([]);
@@ -516,29 +562,53 @@ describe('endpoints.json validation', () => {
       }
     });
 
-    // The generator adds these to the operation. hack.ts strips $ and _ from param names,
-    // so a name with either would reach Graph renamed, and a queryParams list that leaves
-    // one out hides it. Path params go by camelCase at runtime ({site-id} is siteId).
+    // The generator adds these to the operation, and Graph gets each name as written, so an
+    // OData option needs its $ ($select). The tool exposes it without $ or _, and a
+    // queryParams list that leaves one out hides it. Path params go by camelCase at runtime
+    // ({site-id} is siteId).
     it('declares extraQueryParams the generator adds as plain optional query params', () => {
+      const odataOptions = specQueryOptions([...generated.values()]).map((p) => p.name);
       for (const e of endpoints.filter((x) => x.extraQueryParams)) {
         expect(e.fixedBody, `${e.toolName} extraQueryParams on a fixedBody entry`).toBeUndefined();
         const pathParams = [...e.pathPattern.matchAll(/\{([^}]+)\}/g)].map((m) =>
           m[1].replace(/-/g, '').toLowerCase()
         );
+        const wireNames = (generated.get(e.toolName)?.parameters ?? [])
+          .filter((p) => p.type === 'Query')
+          .map((p) => p.wireName);
         for (const [name, schema] of Object.entries(e.extraQueryParams!)) {
           const label = `${e.toolName} extraQueryParams.${name}`;
-          expect(name, label).toMatch(/^[A-Za-z][A-Za-z0-9]*$/);
-          expect(pathParams, label).not.toContain(name.toLowerCase());
+          expect(name, label).toMatch(/^\$?[A-Za-z][A-Za-z0-9]*$/);
+          // Without its $ Graph would get select=, which it ignores
+          expect(odataOptions, `${label} is an OData option: write it with $`).not.toContain(name);
+          const bare = name.replace(/^\$/, '').toLowerCase();
+          expect(pathParams, label).not.toContain(bare);
           expect(typeof schema.type, `${label} type`).toBe('string');
           expect(typeof schema.description, `${label} description`).toBe('string');
-          expect(queryNames(e.toolName), `${label} not generated`).toContain(name.toLowerCase());
+          expect(wireNames, `${label} not generated`).toContain(name);
           if (e.queryParams) {
             expect(
               e.queryParams.map((p) => p.toLowerCase()),
               label
-            ).toContain(name.toLowerCase());
+            ).toContain(bare);
           }
         }
+      }
+    });
+
+    // The response is trimmed to the default, so the tool has to take select for a caller
+    // to change it, and the default must keep id for follow-up calls.
+    it('sets defaultSelect only where the tool takes select, as a plain field list with id', () => {
+      const withDefault = endpoints.filter((x) => x.defaultSelect !== undefined);
+      expect(withDefault.length).toBeGreaterThan(0);
+      for (const e of withDefault) {
+        const label = `${e.toolName} defaultSelect`;
+        expect(queryNames(e.toolName), `${e.toolName} has no select`).toContain('select');
+        if (e.queryParams) expect(e.queryParams.map((p) => p.toLowerCase())).toContain('select');
+        const fields = e.defaultSelect!.split(',');
+        for (const field of fields) expect(field, label).toMatch(/^[A-Za-z][A-Za-z0-9]*$/);
+        expect(new Set(fields).size, label).toBe(fields.length);
+        expect(fields, label).toContain('id');
       }
     });
 
@@ -567,6 +637,17 @@ describe('endpoints.json validation', () => {
       for (const e of endpoints.filter((x) => x.plainSearch)) {
         expect(e.method, `${e.toolName} plainSearch`).toBe('get');
         expect(queryNames(e.toolName), `${e.toolName} has no $search`).toContain('search');
+      }
+    });
+
+    it('puts honorNonIndexedQueries only on GET tools that take $filter', () => {
+      const flagged = endpoints.filter((x) => x.honorNonIndexedQueries);
+      // Without a shipped entry to check, the loop below would pass on nothing
+      expect(flagged.map((e) => e.toolName)).toContain('list-sharepoint-site-list-items');
+      for (const e of flagged) {
+        expect(e.method, `${e.toolName} honorNonIndexedQueries`).toBe('get');
+        expect(queryNames(e.toolName), `${e.toolName} has no $filter`).toContain('filter');
+        if (e.queryParams) expect(e.queryParams.map((p) => p.toLowerCase())).toContain('filter');
       }
     });
 

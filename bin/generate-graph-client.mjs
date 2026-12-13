@@ -2,7 +2,11 @@
 
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { downloadGraphOpenAPI, readSpecPin, resolveSpecRef } from './modules/download-openapi.mjs';
+import {
+  downloadGraphOpenAPI,
+  GRAPH_METADATA_REVISION,
+  GRAPH_OPENAPI,
+} from './modules/download-openapi.mjs';
 import { generateMcpTools } from './modules/generate-mcp-tools.mjs';
 import { createAndSaveSimplifiedOpenAPI } from './modules/simplified-openapi.mjs';
 
@@ -10,6 +14,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 const openapiDir = path.join(rootDir, 'openapi');
+// Raw specs from older revisions (including the original unpinned cache) are never used.
+const specCacheDir = path.join(openapiDir, GRAPH_METADATA_REVISION);
 const srcDir = path.join(rootDir, 'src');
 
 const endpointsFile = path.join(srcDir, 'endpoints.json');
@@ -21,13 +27,13 @@ const generatedDir = path.join(srcDir, 'generated');
 const targets = [
   {
     version: 'v1.0',
-    specFile: path.join(openapiDir, 'openapi.yaml'),
+    specFile: path.join(specCacheDir, 'openapi.yaml'),
     trimmedFile: path.join(openapiDir, 'openapi-trimmed.yaml'),
     clientFile: path.join(generatedDir, 'client.ts'),
   },
   {
     version: 'beta',
-    specFile: path.join(openapiDir, 'openapi-beta.yaml'),
+    specFile: path.join(specCacheDir, 'openapi-beta.yaml'),
     trimmedFile: path.join(openapiDir, 'openapi-trimmed-beta.yaml'),
     clientFile: path.join(generatedDir, 'client-beta.ts'),
   },
@@ -35,33 +41,22 @@ const targets = [
 
 const args = process.argv.slice(2);
 const forceDownload = args.includes('--force');
-// --refresh-spec deliberately leaves the pin: it fetches master, reports the new digests,
-// and expects a human to update openapi-pin.json and review the generated client diff.
-const refreshSpec = args.includes('--refresh-spec');
 
 async function main() {
   console.log('Microsoft Graph API OpenAPI Processor');
   console.log('------------------------------------');
 
   try {
-    const refreshRef = refreshSpec
-      ? await resolveSpecRef(readSpecPin(rootDir).repo, 'master')
-      : undefined;
-    if (refreshRef) {
-      console.log(`Resolved OpenAPI refresh ref master to ${refreshRef}`);
-    }
-
     for (const target of targets) {
       console.log(`\n=== Graph ${target.version} ===`);
 
       console.log(`📥 Step 1: Downloading ${target.version} OpenAPI specification`);
-      const downloaded = await downloadGraphOpenAPI(openapiDir, target.specFile, target.version, {
-        repoRoot: rootDir,
-        refreshSpec,
-        refreshRef,
-        forceDownload,
-      });
-      console.log(downloaded ? '✅ Downloaded' : '⏭️ Download skipped (file exists)');
+      const downloaded = await downloadGraphOpenAPI(
+        target.specFile,
+        GRAPH_OPENAPI[target.version],
+        forceDownload
+      );
+      console.log(downloaded ? '✅ Downloaded' : '⏭️ Using verified cached specification');
 
       console.log('🔧 Step 2: Creating simplified OpenAPI specification');
       createAndSaveSimplifiedOpenAPI(

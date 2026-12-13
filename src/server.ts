@@ -50,6 +50,7 @@ import {
   credentialCheckMessage,
   type ClientCredentialCheck,
 } from './lib/microsoft-auth.js';
+import { isStructuredOutputEnabled } from './lib/output-schema.js';
 import { isAllowedRedirectUri, parseAllowlist } from './lib/redirect-uri-validation.js';
 import { withToolBlocklist } from './lib/tool-blocklist.js';
 import { installMetricsObserver, seedAdvertisedSurface } from './lib/metrics-transport.js';
@@ -455,6 +456,7 @@ class MicrosoftGraphServer {
           readOnly: Boolean(this.options.readOnly),
           multiAccount: this.multiAccount,
           attachmentUrlsEnabled: Boolean(this.options.http && this.options.enableAttachmentUrls),
+          toolsFiltered: Boolean(this.options.enabledTools || this.options.allowedScopes),
         }),
         maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS,
         // The tool set is fixed for the life of a server, so no list ever changes
@@ -500,6 +502,7 @@ class MicrosoftGraphServer {
       userFields: this.options.userFields,
       blockedTools: this.options.blockedTools,
       mcpApps,
+      strictParams: this.options.strictParams,
     };
 
     if (this.options.discovery) {
@@ -586,6 +589,12 @@ class MicrosoftGraphServer {
     if (this.options.enableMcpApps && this.options.toon) {
       logger.warn(
         '--enable-mcp-apps has no effect with --toon: the MCP Apps views read JSON tool results.'
+      );
+    }
+
+    if (isStructuredOutputEnabled() && this.options.toon) {
+      logger.warn(
+        '--structured-output has no effect with --toon: structuredContent is the JSON body parsed back.'
       );
     }
 
@@ -707,6 +716,12 @@ class MicrosoftGraphServer {
 
     if (this.options.readOnly) {
       logger.info('Server running in READ-ONLY mode. Write operations are disabled.');
+    }
+
+    if (this.options.strictParams) {
+      logger.info(
+        'Strict parameter validation enabled: unrecognized tool parameters will be rejected.'
+      );
     }
 
     // The minting feature lives entirely inside the HTTP branch below, because

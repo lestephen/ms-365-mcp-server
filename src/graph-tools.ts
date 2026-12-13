@@ -86,15 +86,23 @@ import {
   paginationAllowed,
   positiveIntFromEnv,
   SKIPTOKEN_PARAM_DESCRIPTION,
-  TIMEZONE_PARAM_DESCRIPTION,
+  getTimezoneParamDescription,
   IF_MATCH_PARAM_DESCRIPTION,
 } from './lib/param-descriptions.js';
+import { getDefaultTimezone } from './lib/default-timezone.js';
+import { graphToolOutputSchema, structuredContentFromText } from './lib/output-schema.js';
 import { describePathParam } from './lib/path-params.js';
 import {
   prepareUnencodedPathParameter,
   refineUnencodedPathParameterSchema,
 } from './lib/unencoded-path-params.js';
-import { queryParameterSchema } from './lib/query-parameter-schema.js';
+import {
+  findQueryParameter,
+  missingQueryOption,
+  queryParameterSchema,
+  specQueryOptions,
+  withSkiptoken,
+} from './lib/query-parameter-schema.js';
 import {
   anyFieldPresent,
   isTransportEnvelope,
@@ -105,7 +113,9 @@ import { parseTeamsUrl } from './lib/teams-url-parser.js';
 import {
   MAIL_TEXT_DEFAULT_MAX_RESPONSE_CHARS,
   MAIL_TEXT_DEFAULT_MAX_CHARS,
+  MAIL_TEXT_DEFAULT_MAX_RECIPIENTS,
   MAIL_TEXT_MAX_INPUT_CHARS,
+  MAIL_TEXT_MAX_RECIPIENTS,
   MAIL_TEXT_MAX_IDS,
   MAIL_TEXT_MAX_TOP,
   MAIL_TEXT_SELECT,
@@ -134,6 +144,7 @@ import {
 import { bodyParamSchemas, buildFixedBody, type BodyParamConfig } from './lib/body-params.js';
 import logger from './logger.js';
 import {
+  DRAFT_ATTACHMENT_FIELDS,
   mcpAppResultWithoutBody,
   mcpAppToolMeta,
   noteMcpAppTool,
@@ -172,6 +183,7 @@ interface EndpointConfig {
   returnDownloadUrl?: boolean;
   supportsTimezone?: boolean;
   supportsExpandExtendedProperties?: boolean;
+  supportsDraftAttachmentInventory?: boolean;
   llmTip?: string;
   // Replaces the Microsoft-supplied base description everywhere it is surfaced (tool
   // registration, BM25 discovery index, search-tools, get-tool-schema). Use when the
@@ -202,12 +214,18 @@ interface EndpointConfig {
   // The query parameters Graph really accepts here, when that is fewer than the generic OData
   // options the spec lists. Unset keeps every generated one. Keep skiptoken where the tool pages.
   queryParams?: string[];
+  // Fields the response is trimmed to when the caller passes no select. Not sent to Graph.
+  // The reply and forward drafts would otherwise return the whole quoted thread (#877).
+  defaultSelect?: string;
   maxTop?: number; // Upper bound for $top, enforced in the schema
   nameFilter?: boolean; // Adds a `name` param that filters the returned members by displayName/email
   // Adds a `token` param: Graph pages and resumes this delta query with token=, not $skiptoken
   deltaToken?: boolean;
   // Sends $search as search= (no $), the form Graph documents here. Only that form takes *
   plainSearch?: boolean;
+  // Sends Prefer: HonorNonIndexedQueriesWarningMayFailRandomly with a $filter or $orderby.
+  // Without it Graph 400s a SharePoint list query on a column that has no index (#852)
+  honorNonIndexedQueries?: boolean;
   mentionShorthand?: boolean; // Rewrites <at user-id="..."> in the message body into Graph mentions
   // MCP Apps view (src/apps/<view>.html and .js) that hosts render for this tool's results
   // under --enable-mcp-apps. tools names the tools the view may call, by role; a role
@@ -275,6 +293,8 @@ const allEndpoints = [
     logger.error(m)
   ),
 ];
+
+const SPEC_QUERY_OPTIONS = withSkiptoken(specQueryOptions(allEndpoints));
 
 /**
  * Prefix beta-version tools with a [beta] marker so the instability is visible in the
@@ -741,6 +761,80 @@ function isConfirmGateEnabled(): boolean {
   return process.env.MS365_MCP_REQUIRE_CONFIRM === 'true';
 }
 
+function resolveStrictParams(option?: boolean): boolean {
+  if (option !== undefined) return option;
+  return (
+    process.env.MS365_MCP_STRICT_PARAMS === 'true' || process.env.MS365_MCP_STRICT_PARAMS === '1'
+  );
+}
+
+type GraphToolRegistry = ReadonlyMap<
+  string,
+  { tool: (typeof allEndpoints)[number]; config: EndpointConfig | undefined }
+>;
+
+/**
+ * When a /me/... tool is called with userId / user-id as its only unrecognized
+ * parameter, point to the registered /users/:userId/... counterpart if one is
+ * enabled on this server (e.g. get-calendar-view -> get-shared-calendar-view).
+ */
+function findUserScopedTwinTool(
+  tool: (typeof allEndpoints)[number],
+  config: EndpointConfig | undefined,
+  unrecognizedParams: readonly string[],
+  availableTools?: GraphToolRegistry
+): string | undefined {
+  if (!availableTools || config?.fixedBody || !tool.path.startsWith('/me/')) return undefined;
+  if (!unrecognizedParams.every((name) => name === 'userId' || name === 'user-id')) {
+    return undefined;
+  }
+  const targetPath = `/users/:userId${tool.path.slice('/me'.length)}`;
+  const method = tool.method.toLowerCase();
+  for (const [alias, entry] of availableTools) {
+    if (
+      !entry.config?.fixedBody &&
+      entry.tool.method.toLowerCase() === method &&
+      entry.tool.path === targetPath
+    ) {
+      return alias;
+    }
+  }
+  return undefined;
+}
+
+function unknownParametersError(
+  toolAlias: string,
+  unrecognizedParams: readonly string[],
+  suggestedTool?: string
+): CallToolResult {
+  logger.warn(
+    `Refusing ${toolAlias}: unrecognized parameter(s) ${unrecognizedParams.map(describeText).join(', ')}`
+  );
+  const quoted = unrecognizedParams.map((name) => `'${name}'`).join(', ');
+  const prefix =
+    unrecognizedParams.length === 1
+      ? `Unknown parameter ${quoted} for tool '${toolAlias}'.`
+      : `Unknown parameters ${quoted} for tool '${toolAlias}'.`;
+  const guidance = suggestedTool
+    ? ` This tool operates on the signed-in user (/me); use '${suggestedTool}' for another user.`
+    : ' Check the tool schema for accepted parameters.';
+  return {
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify({
+          error: 'unknown_parameter',
+          tool: toolAlias,
+          parameters: unrecognizedParams,
+          ...(suggestedTool ? { suggestedTool } : {}),
+          message: `${prefix}${guidance}`,
+        }),
+      },
+    ],
+    isError: true,
+  };
+}
+
 type TextContent = {
   type: 'text';
   text: string;
@@ -1133,6 +1227,7 @@ interface UtilityToolContext {
   accountNames: string[];
   httpMode: boolean;
   userFields?: string[];
+  strictParams?: boolean;
 }
 
 interface UtilityTool {
@@ -2352,7 +2447,7 @@ export const UTILITY_TOOLS: readonly UtilityTool[] = [
     searchKeywords:
       'triage inbox skim many emails at once without quoted history signature footer tracking links',
     description:
-      'Triage view of up to 20 mail messages at once, as text with the bulk junk removed: invisible padding, image placeholders and quoted reply history (forwards keep theirs). Links are kept: Safe Links, Proofpoint and Google redirects are unwrapped to the real address and tracking parameters (utm_* and similar) dropped; only an address still over 300 characters (a tracking redirect) is shortened to \u27e6link: domain\u27e7. Everything else (signatures, footers, whitespace) is left as the message has it; line endings become \\n and \u27e6 \u27e7 in the body itself appear as [ ]. Use get-mail-message for the raw body or the quoted thread. Give messageIds (up to 20), or folderId with optional top and filter or search for the newest messages in a folder. Each message is cut to maxChars characters (default 3,000; marked truncated: true): pass a larger maxChars, up to 300,000, for the whole of a long message; a body over 300,000 characters is cleaned only that far. If the whole result would exceed the server limit (MS365_MCP_READ_MAIL_TEXT_MAX_CHARS, default 80000) the call fails, listing the largest messages, instead of returning part of it. Returns [{ id, from, to, cc, subject, received, hasAttachments, text, chars, truncated }].',
+      'Triage view of up to 20 mail messages at once, as text with the bulk junk removed: invisible padding, image placeholders and quoted reply history (forwards keep theirs). Links are kept: Safe Links, Proofpoint and Google redirects are unwrapped to the real address and tracking parameters (utm_* and similar) dropped; only an address still over 300 characters (a tracking redirect) is shortened to \u27e6link: domain\u27e7. Everything else (signatures, footers, whitespace) is left as the message has it; line endings become \\n and \u27e6 \u27e7 in the body itself appear as [ ]. Use get-mail-message for the raw body or the quoted thread. Give messageIds (up to 20), or search or filter to find messages across all folders (Sent, Drafts and Deleted included), or folderId with optional top and filter or search for the newest messages in one folder. A folderId such as inbox does not cover its subfolders: omit it to find a message wherever it was filed. Each message text is cut to maxChars characters (default 3,000; marked truncated: true): pass a larger maxChars, up to 300,000, for the whole of a long message; a body over 300,000 characters is cleaned only that far. The to and cc lists keep the first maxRecipients addresses each (default 10, up to 500; 0 lists none), and toMore/ccMore, present only when addresses were left out, give how many; get-mail-message with select toRecipients,ccRecipients gives them all. If the whole result would exceed the server limit (MS365_MCP_READ_MAIL_TEXT_MAX_CHARS, default 80000) the call fails, listing the largest messages, instead of returning part of it. Returns [{ id, from, to, toMore?, cc, ccMore?, subject, received, hasAttachments, text, chars, truncated }], or { messages: [...], more: true, "@odata.nextLink": ... } when more matches exist (pass @odata.nextLink as skiptoken for the next page).',
     mutatesState: false,
     openWorldHint: true,
     buildSchema: (ctx) => {
@@ -2368,7 +2463,7 @@ export const UTILITY_TOOLS: readonly UtilityTool[] = [
           .string()
           .optional()
           .describe(
-            'Folder to read from: a well-known name (inbox, sentitems, drafts, archive, deleteditems, junkemail) or a folder id.'
+            'Read only this folder, without its subfolders: a well-known name (inbox, sentitems, drafts, archive, deleteditems, junkemail) or a folder id. Omit it to search or filter across all folders.'
           ),
         top: z
           .number()
@@ -2377,20 +2472,27 @@ export const UTILITY_TOOLS: readonly UtilityTool[] = [
           .max(MAIL_TEXT_MAX_TOP)
           .optional()
           .describe(
-            `With folderId: how many messages, newest first (default and max ${MAIL_TEXT_MAX_TOP}).`
+            `Without messageIds: how many messages (default and max ${MAIL_TEXT_MAX_TOP}).`
           ),
         filter: z
           .string()
           .optional()
           .describe(
-            "With folderId: OData $filter, e.g. receivedDateTime ge 2026-10-01T00:00:00Z or from/emailAddress/address eq 'a@example.com'."
+            "Without messageIds: OData $filter, e.g. receivedDateTime ge 2026-10-01T00:00:00Z and from/emailAddress/address eq 'a@example.com'. Without orderby, Graph returns filtered messages oldest first."
+          ),
+        orderby: z
+          .string()
+          .optional()
+          .describe(
+            'Without messageIds: OData $orderby, e.g. receivedDateTime desc. With filter, Graph requires every orderby property to appear in filter first (e.g. start filter with receivedDateTime ge ...). Cannot combine with search (search already orders newest first).'
           ),
         search: z
           .string()
           .optional()
           .describe(
-            'With folderId: KQL search, e.g. from:paul subject:"quarterly report" (quoting is normalised as for list-mail-messages). Graph cannot combine it with filter.'
+            'Without messageIds: KQL search, newest first, e.g. from:paul subject:"quarterly report" (quoting is normalised as for list-mail-messages). Graph cannot combine it with filter or orderby.'
           ),
+        skiptoken: z.string().optional().describe(SKIPTOKEN_PARAM_DESCRIPTION),
         maxChars: z
           .number()
           .int()
@@ -2399,6 +2501,15 @@ export const UTILITY_TOOLS: readonly UtilityTool[] = [
           .optional()
           .describe(
             'Cut each message text to this many characters (marked truncated). Default 3,000; pass up to 300,000 for the whole of a long message (a body over 300,000 characters is cleaned only that far, also marked truncated).'
+          ),
+        maxRecipients: z
+          .number()
+          .int()
+          .min(0)
+          .max(MAIL_TEXT_MAX_RECIPIENTS)
+          .optional()
+          .describe(
+            `Keep this many to and cc addresses each; toMore/ccMore, present only when addresses were left out, give how many. Default ${MAIL_TEXT_DEFAULT_MAX_RECIPIENTS}, up to ${MAIL_TEXT_MAX_RECIPIENTS}; 0 lists none.`
           ),
       };
       if (ctx.multiAccount) {
@@ -2423,8 +2534,12 @@ export const UTILITY_TOOLS: readonly UtilityTool[] = [
       const folderId = params.folderId as string | undefined;
       const top = params.top as number | undefined;
       const filter = params.filter as string | undefined;
+      const orderby = params.orderby as string | undefined;
       const search = params.search as string | undefined;
+      const skiptoken = params.skiptoken as string | undefined;
       const maxChars = (params.maxChars as number | undefined) ?? MAIL_TEXT_DEFAULT_MAX_CHARS;
+      const maxRecipients =
+        (params.maxRecipients as number | undefined) ?? MAIL_TEXT_DEFAULT_MAX_RECIPIENTS;
       const accountParam = params.account as string | undefined;
       const envLimit = Number(process.env.MS365_MCP_READ_MAIL_TEXT_MAX_CHARS);
       const limit =
@@ -2458,6 +2573,7 @@ export const UTILITY_TOOLS: readonly UtilityTool[] = [
         };
 
         let entries: Array<MailTextEntry | { id: string; error: string }>;
+        let nextLink: string | undefined;
         if (ids !== undefined) {
           // One $batch for all ids; each sub-request asks Graph for a text body.
           const requests = ids.map((id, i) => ({
@@ -2491,7 +2607,7 @@ export const UTILITY_TOOLS: readonly UtilityTool[] = [
                     : `${e?.code ?? x.status}: ${e?.message ?? ''}`.trim(),
               };
             }
-            return toMailTextEntry(x.body ?? {}, maxChars);
+            return toMailTextEntry(x.body ?? {}, maxChars, maxRecipients);
           });
         } else {
           const queryParams: Record<string, string> = {
@@ -2499,6 +2615,7 @@ export const UTILITY_TOOLS: readonly UtilityTool[] = [
             $top: String(top ?? MAIL_TEXT_MAX_TOP),
           };
           if (filter !== undefined) queryParams['$filter'] = filter;
+          if (orderby !== undefined) queryParams['$orderby'] = orderby.trim();
           if (search !== undefined) {
             // The same KQL quoting repair list-mail-messages gets.
             queryParams['$search'] = search;
@@ -2509,16 +2626,30 @@ export const UTILITY_TOOLS: readonly UtilityTool[] = [
             );
             if (searchError) return searchError;
           }
-          const r = await requestJson(
-            `/me/mailFolders/${encodeURIComponent(folderId as string)}/messages?${new URLSearchParams(queryParams)}`,
-            { headers: { Prefer: PREFER_TEXT_BODY } }
-          );
+          if (skiptoken !== undefined) {
+            queryParams['$skiptoken'] = skiptoken;
+            const skiptokenError = normalizeSkiptokenQueryParam(queryParams, 'read-mail-text');
+            if (skiptokenError) return skiptokenError;
+          }
+          const base =
+            folderId === undefined ? '/me' : `/me/mailFolders/${encodeURIComponent(folderId)}`;
+          const r = await requestJson(`${base}/messages?${new URLSearchParams(queryParams)}`, {
+            headers: { Prefer: PREFER_TEXT_BODY },
+          });
           if (r.error) return r.error;
           entries = ((r.data?.value ?? []) as GraphMessage[]).map((m) =>
-            toMailTextEntry(m, maxChars)
+            toMailTextEntry(m, maxChars, maxRecipients)
           );
+          const rawNext = r.data?.['@odata.nextLink'];
+          if (typeof rawNext === 'string' && rawNext.length > 0) {
+            nextLink = rawNext;
+          }
         }
-        const text = JSON.stringify(entries);
+        const payload =
+          nextLink !== undefined
+            ? { messages: entries, more: true, '@odata.nextLink': nextLink }
+            : entries;
+        const text = JSON.stringify(payload);
         if (text.length > limit) return fail(oversizeError(entries, text.length, limit));
         return { content: [{ type: 'text', text }] };
       } catch (error) {
@@ -3182,12 +3313,15 @@ function buildUtilitySchema(
   return schema;
 }
 
-// A plain z.object strips unknown keys, as v1's raw-shape tool() did
+// A plain z.object strips unknown keys, as v1's raw-shape tool() did.
+// In strict-params mode, reject unknown keys instead of stripping them.
 function registerUtilityToolWithMcp(
   server: McpServer,
   utility: UtilityTool,
   ctx: UtilityToolContext,
-  inputSchema = z.object(buildUtilitySchema(utility, ctx))
+  inputSchema = ctx.strictParams
+    ? z.object(buildUtilitySchema(utility, ctx)).strict()
+    : z.object(buildUtilitySchema(utility, ctx))
 ): void {
   server.registerTool(
     utility.name,
@@ -3215,9 +3349,19 @@ async function executeUtilityTool(
   // logging while this fork had one for Prometheus metrics, both wrapping the same
   // utility.execute. This is the union, on EKI's signature because `route` must survive
   // (a utility reached through execute-tool is not a direct call).
+  // Strict params (upstream #868) checks against the schema as registered, which here
+  // includes the EKI confirm parameter on mutating utilities.
   const requestId = randomUUID();
   const startedAt = Date.now();
   const elapsed = () => (Date.now() - startedAt) / 1000;
+  if (ctx.strictParams) {
+    const allowedParams = buildUtilitySchema(utility, ctx);
+    const unrecognizedParams = Object.keys(params).filter((key) => !hasOwn(allowedParams, key));
+    if (unrecognizedParams.length > 0) {
+      recordToolCall(utility.name, route, 'error', elapsed());
+      return unknownParametersError(utility.name, unrecognizedParams);
+    }
+  }
   const upn = getUserIdentityForAudit(getRequestTokens()?.accessToken);
   if (isConfirmGateEnabled() && utility.mutatesState && params.confirm !== true) {
     logger.warn(`Refusing destructive utility ${utility.name}: missing confirm: true`);
@@ -3554,16 +3698,26 @@ function escapeIfStringLiteral(template: string, names: string[], value: unknown
   return quoted ? String(value).replace(/'/g, "''") : String(value);
 }
 
+// A :name placeholder ends where the name does, so :chatMessageId is not the start of
+// :chatMessageId1
+function colonPlaceholder(name: string): RegExp {
+  return new RegExp(`:${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9])`);
+}
+
 // Fills the placeholder of one path param, written {message-id} (endpoints.json) or
-// :messageId (generated client). A :name placeholder ends where the name does, so
-// :chatMessageId does not fill the start of :chatMessageId1. A function replacement,
-// so "$`" and "$'" in a raw value are not replacement patterns.
+// :messageId (generated client). A function replacement, so "$`" and "$'" in a raw
+// value are not replacement patterns.
 function fillPathParam(path: string, names: string[], value: string): string {
   for (const name of new Set(names)) {
-    const colonForm = new RegExp(`:${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9])`);
-    path = path.replace(`{${name}}`, () => value).replace(colonForm, () => value);
+    path = path.replace(`{${name}}`, () => value).replace(colonPlaceholder(name), () => value);
   }
   return path;
+}
+
+// Same boundary as fillPathParam, so a name that only starts a placeholder (`message`
+// on a :messageId path) goes on to the body rescue or the drop warning
+function hasPathPlaceholder(path: string, names: string[]): boolean {
+  return names.some((name) => path.includes(`{${name}}`) || colonPlaceholder(name).test(path));
 }
 
 function invalidPathParameter(message: string) {
@@ -3608,6 +3762,42 @@ function isAllowedInlineBytes(toolName: string, fieldPath: string): boolean {
   return ALLOWED_INLINE_BYTES[toolName]?.has(fieldPath) ?? false;
 }
 
+// The on/off controls the parameter loop below skips, for the tools registration gives
+// them to. Registration types them as booleans, but execute-tool hands its parameters over
+// unchecked, and a string "true" reads as off: fetchAllPages would return one page as if
+// it were the whole list (#893). One the tool lacks is left to the loop, as before.
+function nonBooleanControlError(
+  tool: (typeof api.endpoints)[0],
+  config: EndpointConfig | undefined,
+  params: Record<string, unknown>
+) {
+  const controls = [
+    'includeHeaders',
+    'excludeResponse',
+    ...(isFetchAllPagesApplicable(tool) ? ['fetchAllPages'] : []),
+    ...(isDestructiveOperation(tool.method, config) ? ['confirm'] : []),
+    ...(config?.supportsExpandExtendedProperties ? ['expandExtendedProperties'] : []),
+  ];
+  // Empty means unset, as for the rest of the parameters
+  const name = controls.find(
+    (key) => params[key] != null && params[key] !== '' && typeof params[key] !== 'boolean'
+  );
+  if (!name) return undefined;
+  return {
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify({
+          error: 'invalid_query_parameter',
+          parameter: name,
+          message: 'Must be true or false (a boolean).',
+        }),
+      },
+    ],
+    isError: true,
+  };
+}
+
 async function executeGraphTool(
   tool: (typeof api.endpoints)[0],
   config: EndpointConfig | undefined,
@@ -3616,7 +3806,9 @@ async function executeGraphTool(
   authManager?: AuthManager,
   blockedOperations: BlockedOperationMatcher[] = [],
   route: ToolRoute = 'direct',
-  userFields?: string[]
+  userFields?: string[],
+  strictParams = false,
+  availableTools?: GraphToolRegistry
 ): Promise<CallToolResult> {
   logger.info(`Tool ${tool.alias} called with params: ${describeParamsForLog(params)}`);
   const startedAt = Date.now();
@@ -3629,6 +3821,9 @@ async function executeGraphTool(
     }
     return result;
   };
+
+  const nonBoolean = nonBooleanControlError(tool, config, params);
+  if (nonBoolean) return finish(nonBoolean);
 
   if (
     isConfirmGateEnabled() &&
@@ -3688,7 +3883,13 @@ async function executeGraphTool(
     let accountAccessToken: string | undefined;
     if (authManager && !authManager.isOAuthModeEnabled() && !getRequestTokens()) {
       try {
-        accountAccessToken = await authManager.getTokenForAccount(accountParam);
+        // Every alternative the tool has, work ones included: the auth manager keeps only
+        // those the server requests, then refuses an account whose own scopes
+        // (--account-allowed-scopes) fit none of them.
+        accountAccessToken = await authManager.getTokenForAccount(
+          accountParam,
+          getEndpointScopeGroups(config, 'org')
+        );
       } catch (err) {
         return finish({
           content: [
@@ -3702,7 +3903,15 @@ async function executeGraphTool(
       }
     }
 
-    const parameterDefinitions = tool.parameters || [];
+    // skiptoken only where registration offers it, so a tool that does not page refuses it
+    const generatedParameters = tool.parameters || [];
+    const parameterDefinitions = isSkiptokenApplicable(
+      tool,
+      generatedParameters.map((p) => p.name),
+      config
+    )
+      ? withSkiptoken(generatedParameters)
+      : generatedParameters;
 
     let path = tool.path;
     const queryParams: Record<string, string> = {};
@@ -3714,6 +3923,7 @@ async function executeGraphTool(
       parameterDefinitions.find((p) => p.type === 'Body')?.schema as z.ZodTypeAny | undefined
     );
     const strayBodyFields: Record<string, unknown> = {};
+    const unrecognizedParams: string[] = [];
     // Set when the caller's body was reshaped because it held a nested field (an itemBody)
     // rather than the entity itself - then the caller never wrote the entity, so flattened
     // siblings are still its intended fields even on PATCH (#731)
@@ -3733,38 +3943,16 @@ async function executeGraphTool(
       }
       // Skip control parameters - not part of the Microsoft Graph API
       if (
-        [
-          'account',
-          'confirm',
-          'fetchAllPages',
-          'includeHeaders',
-          'excludeResponse',
-          'timezone',
-          'expandExtendedProperties',
-        ].includes(paramName)
+        ['account', 'confirm', 'fetchAllPages', 'includeHeaders', 'excludeResponse'].includes(
+          paramName
+        ) ||
+        (paramName === 'timezone' && (!strictParams || config?.supportsTimezone)) ||
+        (paramName === 'expandExtendedProperties' &&
+          (!strictParams || config?.supportsExpandExtendedProperties))
       ) {
         continue;
       }
 
-      // Ok, so, MCP clients (such as claude code) doesn't support $ in parameter names,
-      // and others might not support __, so we strip them in hack.ts and restore them here
-      const odataParams = [
-        'filter',
-        'select',
-        'expand',
-        'orderby',
-        'skip',
-        'skiptoken',
-        'top',
-        'count',
-        'search',
-        'format',
-      ];
-      // Handle both "top" and "$top" formats - strip $ if present, then re-add it
-      const bareParamName = paramName.startsWith('$') ? paramName.slice(1) : paramName;
-      const isOdataParam = odataParams.includes(bareParamName.toLowerCase());
-      const normalizedParamName = isOdataParam ? bareParamName.toLowerCase() : bareParamName;
-      const fixedParamName = isOdataParam ? `$${normalizedParamName}` : paramName;
       // Convert kebab-case param names to camelCase for path param matching.
       // endpoints.json uses {message-id} but hack.ts extracts :messageId (camelCase) from the path.
       // LLMs may pass "message-id" (kebab) — we normalize so both forms work.
@@ -3776,40 +3964,52 @@ async function executeGraphTool(
             camelCaseParamName
       );
 
-      // Look up param definition using normalized name (without $) for OData params,
-      // or camelCase equivalent for kebab-case path params
-      const paramDef = parameterDefinitions.find(
-        (p) =>
-          p.name === paramName ||
-          p.name === camelCaseParamName ||
-          (isOdataParam && p.name.replace(/^\$/, '').toLowerCase() === normalizedParamName)
-      );
+      // The tool's name (top), the spec's ($top), or camelCase for kebab-case path params.
+      // Query names also match in any case
+      const paramDef =
+        parameterDefinitions.find(
+          (p) => p.name === paramName || p.wireName === paramName || p.name === camelCaseParamName
+        ) ?? findQueryParameter(parameterDefinitions, paramName);
 
       // execute-tool and passthrough inputs must follow the same contract as
-      // discovery and normal registration.
-      const isQuery = paramDef?.type === 'Query' || isOdataParam;
-      if (isQuery && paramValue != null && paramValue !== '') {
-        const schema = queryParameterSchema(
-          normalizedParamName,
-          paramDef?.schema ?? z.any(),
-          config
-        );
+      // discovery and normal registration. An OData option this tool lacks is refused, not
+      // sent, unless it is a flattened body field (#569). Empty means unset, as for the rest
+      const hasValue = paramValue != null && paramValue !== '';
+      const bodyField =
+        bodyShape && (hasOwn(bodyShape, paramName) || hasOwn(bodyShape, camelCaseParamName));
+      const missingOption =
+        paramDef || bodyField ? undefined : missingQueryOption(SPEC_QUERY_OPTIONS, paramName);
+      // Strict mode reports an empty one with the other unknown params instead
+      if (missingOption && !hasValue && !strictParams) continue;
+      const queryDef = paramDef ?? missingOption;
+      if (queryDef?.type === 'Query' && hasValue) {
+        const schema =
+          queryDef === paramDef
+            ? queryParameterSchema(queryDef.name, queryDef.schema ?? z.any(), config)
+            : undefined;
         if (!schema || !schema.safeParse(paramValue).success) {
-          return {
+          return finish({
             content: [
               {
                 type: 'text',
                 text: JSON.stringify({
                   error: 'invalid_query_parameter',
-                  parameter: fixedParamName,
+                  parameter: queryDef.wireName,
                   message: schema
                     ? 'Value does not match the query contract. Check get-tool-schema.'
                     : 'This endpoint does not support this query parameter.',
+                  ...(!schema && config?.queryParams
+                    ? {
+                        supported: config.queryParams.map(
+                          (name) => findQueryParameter(parameterDefinitions, name)?.wireName ?? name
+                        ),
+                      }
+                    : {}),
                 }),
               },
             ],
             isError: true,
-          };
+          });
         }
       }
 
@@ -3855,7 +4055,7 @@ async function executeGraphTool(
 
           case 'Query':
             if (paramValue !== '' && paramValue != null) {
-              queryParams[fixedParamName] = `${paramValue}`;
+              queryParams[paramDef.wireName] = `${paramValue}`;
             }
             break;
 
@@ -3891,18 +4091,16 @@ async function executeGraphTool(
           }
 
           case 'Header':
-            headers[fixedParamName] = `${paramValue}`;
+            headers[paramDef.wireName] = `${paramValue}`;
             break;
         }
-      } else if (paramName === 'body') {
+      } else if (
+        paramName === 'body' &&
+        (!strictParams || (httpMethod !== 'GET' && !config?.fixedBody))
+      ) {
         body = paramValue;
         logger.info(`Set body param: ${describeShape(body)} (${serializedSize(body)} bytes)`);
-      } else if (
-        path.includes(`:${paramName}`) ||
-        path.includes(`{${paramName}}`) ||
-        path.includes(`:${camelCaseParamName}`) ||
-        path.includes(`{${camelCaseParamName}}`)
-      ) {
+      } else if (hasPathPlaceholder(path, [paramName, camelCaseParamName])) {
         // Fallback: path param not declared in tool.parameters (generated client omits them).
         // Replace placeholder directly so the URL is valid.
         let encodedValue: string;
@@ -3938,13 +4136,6 @@ async function executeGraphTool(
         // Some generated operations omit this Graph-supported header. Expose it only on
         // configured endpoints and forward it through the same request header path.
         headers['If-Match'] = `${paramValue}`;
-      } else if (isOdataParam) {
-        // Fallback: OData param recognised by name but absent from generated client's parameter
-        // list — forward it as a query param rather than silently dropping it.
-        queryParams[fixedParamName] = `${paramValue}`;
-        logger.info(
-          `OData param fallback: forwarded ${fixedParamName} ${describeText(String(paramValue))}`
-        );
       } else if (tool.path === '/$batch' && paramName === 'requests') {
         // The generated graph-batch Body schema is an empty passthrough object, so its
         // shape cannot identify `requests` for the generic flattened-body fallback below.
@@ -3965,11 +4156,23 @@ async function executeGraphTool(
         logger.info(
           `Body field fallback: merging top-level param '${fieldName}' into request body`
         );
+      } else if (strictParams) {
+        unrecognizedParams.push(paramName);
       } else {
         logger.warn(
           `Dropping unrecognized parameter ${describeText(paramName)} for tool ${tool.alias}`
         );
       }
+    }
+
+    if (strictParams && unrecognizedParams.length > 0) {
+      const suggestedTool = findUserScopedTwinTool(
+        tool,
+        config,
+        unrecognizedParams,
+        availableTools
+      );
+      return finish(unknownParametersError(tool.alias, unrecognizedParams, suggestedTool));
     }
 
     // encodeURIComponent leaves "." alone and skipEncoding values go in raw, so a path
@@ -4270,15 +4473,26 @@ async function executeGraphTool(
 
     const preferValues: string[] = [];
 
-    // Handle timezone parameter for calendar endpoints
-    if (config?.supportsTimezone && params.timezone) {
-      preferValues.push(`outlook.timezone="${params.timezone}"`);
-      logger.info(`Setting timezone preference: outlook.timezone="${params.timezone}"`);
+    // Handle timezone parameter for calendar endpoints. Blank or non-string (discovery
+    // passes raw values) counts as not given, so the server default applies.
+    const callTimezone = typeof params.timezone === 'string' ? params.timezone.trim() : '';
+    const timezone = config?.supportsTimezone ? callTimezone || getDefaultTimezone() : undefined;
+    if (timezone) {
+      preferValues.push(`outlook.timezone="${timezone}"`);
+      logger.info(`Setting timezone preference: outlook.timezone="${timezone}"`);
     }
 
     const bodyFormat = process.env.MS365_MCP_BODY_FORMAT || 'text';
     if (bodyFormat !== 'html' && tool.method.toUpperCase() === 'GET') {
       preferValues.push(`outlook.body-content-type="${bodyFormat}"`);
+    }
+
+    // Trimmed, as an empty orderby array arrives here as ''
+    if (
+      config?.honorNonIndexedQueries &&
+      (queryParams['$filter']?.trim() || queryParams['$orderby']?.trim())
+    ) {
+      preferValues.push('HonorNonIndexedQueriesWarningMayFailRandomly');
     }
 
     if (preferValues.length > 0) {
@@ -4307,13 +4521,9 @@ async function executeGraphTool(
     }
     // The fallback applies whenever the configured default is what goes out, even
     // when the caller echoed it explicitly; a different explicit Accept is honoured as-is.
-    // A caller-set $format wins over Accept at Graph, so a retry would be refused again:
-    // no fallback then either.
     const acceptFallback =
       // Media types compare case-insensitively (RFC 9110 §8.3.1).
-      config?.acceptType &&
-      headers['Accept']?.toLowerCase() === config.acceptType.toLowerCase() &&
-      queryParams['$format'] === undefined
+      config?.acceptType && headers['Accept']?.toLowerCase() === config.acceptType.toLowerCase()
         ? config.acceptFallback
         : undefined;
 
@@ -4322,7 +4532,22 @@ async function executeGraphTool(
     // triggers projection; $expand only widens what survives it, since in OData an
     // expanded navigation property comes back in addition to the selected fields
     // (supportsExpandExtendedProperties adds one of its own just above).
-    const requestedSelect = parseSelectFields(queryParams['$select']);
+    // A select of only blanks and commas ([], ' ', ',') counts as none: Graph answers
+    // $select= with a 400, and a defaultSelect would otherwise be skipped. Anything else,
+    // even one parseSelectFields can't read like '/subject', goes to Graph to judge.
+    if (queryParams['$select'] !== undefined && !queryParams['$select'].replace(/[\s,]/g, '')) {
+      delete queryParams['$select'];
+    }
+    // A defaultSelect only trims the response here and is never sent: Learn lists no
+    // $select on these actions, so the request stays what it was before #877.
+    const usesDefaultSelect = Boolean(config?.defaultSelect) && !queryParams['$select'];
+    const requestedSelect = parseSelectFields(
+      usesDefaultSelect ? config?.defaultSelect : queryParams['$select']
+    );
+    const draftAttachmentProjection =
+      config?.supportsDraftAttachmentInventory &&
+      queryParams['$select'] === DRAFT_ATTACHMENT_FIELDS &&
+      queryParams['$expand'] === undefined;
     // Keyed on the Graph path, not the tool name: every tool that reaches the users
     // surface has to be covered, not just list-users.
     const enforcement = userFields === undefined ? 'none' : userFieldEnforcement(path);
@@ -4506,6 +4731,32 @@ async function executeGraphTool(
       return filtered;
     };
     const applyProjection = (body: unknown): unknown => {
+      // The draft inventory never needs file contents, even if Graph ignores $select
+      // or returns an item with none of the requested metadata.
+      if (draftAttachmentProjection) {
+        if (!isPlainObject(body) || !Array.isArray(body.value)) return {};
+        const envelope = ['@odata.nextLink', '@odata.count', 'incomplete', 'truncated'];
+        const fields = [...requestedSelect, '@odata.type'];
+        return {
+          ...Object.fromEntries(
+            envelope.filter((key) => Object.hasOwn(body, key)).map((key) => [key, body[key]])
+          ),
+          value: body.value.map((item) =>
+            isPlainObject(item)
+              ? Object.fromEntries(
+                  fields
+                    .filter(
+                      (key) =>
+                        Object.hasOwn(item, key) &&
+                        (item[key] === null ||
+                          ['string', 'number', 'boolean'].includes(typeof item[key]))
+                    )
+                    .map((key) => [key, item[key]])
+                )
+              : null
+          ),
+        };
+      }
       // Binary, raw-text and ack payloads are wrapped in an envelope of this server's
       // own making. Projecting one strips every key and hands back {}, losing the
       // transcript or file outright.
@@ -4526,6 +4777,15 @@ async function executeGraphTool(
       return projectSelectedFields(body, keepFields, isUserFieldBoundary);
     };
 
+    function invalidDraftAttachmentPage(body: Record<string, unknown>): boolean {
+      const cursor = body['@odata.nextLink'];
+      return Boolean(
+        body.truncated ||
+        body.incomplete ||
+        (Object.hasOwn(body, '@odata.nextLink') && (typeof cursor !== 'string' || !cursor))
+      );
+    }
+
     if (mergePages && response?.content?.[0]?.text) {
       type ODataPage = {
         value?: unknown[];
@@ -4544,6 +4804,9 @@ async function executeGraphTool(
         if (Array.isArray(firstValue)) {
           let allItems: unknown[] = firstValue;
           let nextLink = combinedResponse['@odata.nextLink'];
+          if (draftAttachmentProjection && invalidDraftAttachmentPage(combinedResponse)) {
+            combinedResponse.incomplete = true;
+          }
           let pageCount = 1;
           // Page one's bytes, to be added to as pages arrive. Undefined stays
           // undefined rather than becoming 0: an unknown total must not read as
@@ -4568,7 +4831,15 @@ async function executeGraphTool(
             const url = new URL(nextLink);
             // nextLink is absolute and version-qualified (/v1.0/... or /beta/...). Strip the
             // version segment so performRequest can re-apply the request's own apiVersion.
-            const nextPath = url.pathname.replace(/^\/(v1\.0|beta)/, '') + url.search;
+            const nextEndpoint = url.pathname.replace(/^\/(v1\.0|beta)/, '');
+            if (draftAttachmentProjection) {
+              // Stay on this draft's list route and keep the projection on every page.
+              const sameList = (route: string) =>
+                JSON.stringify(route.split('/').map(decodeURIComponent));
+              if (sameList(nextEndpoint) !== sameList(path.split('?')[0])) break;
+              url.searchParams.set('$select', DRAFT_ATTACHMENT_FIELDS);
+            }
+            const nextPath = nextEndpoint + url.search;
             const nextOptions = { ...options };
 
             const nextResponse = await graphClient.graphRequest(nextPath, nextOptions);
@@ -4583,7 +4854,13 @@ async function executeGraphTool(
               // clear nextLink and stamp the short list as complete, so stop here and
               // leave nextLink set: result_has_more then reports the read as incomplete,
               // and this page's bytes stay out of the total.
-              if (!Array.isArray(nextJsonResponse.value)) {
+              if (
+                !Array.isArray(nextJsonResponse.value) ||
+                (draftAttachmentProjection &&
+                  (invalidDraftAttachmentPage(nextJsonResponse) ||
+                    (nextResponse._meta?.http_status !== undefined &&
+                      nextResponse._meta.http_status !== 200)))
+              ) {
                 logger.warn(
                   `Pagination stopped at page ${pageCount + 1}: response was not a collection`
                 );
@@ -4742,10 +5019,20 @@ async function executeGraphTool(
       ...graphResponseAuditFields(response),
       ...recipientAuditFields(body),
     });
+
+    // A tool that declares an output schema must answer structuredContent, so parse back
+    // the JSON its text block already carries (--toon and the envelope paths declare no
+    // schema; see lib/output-schema.ts).
+    const structured =
+      !response.isError && graphToolOutputSchema(tool, config, graphClient)
+        ? structuredContentFromText(response.content[0]?.text, tool.alias)
+        : undefined;
+
     return finish({
       content,
       _meta: response._meta,
       isError: response.isError,
+      ...(structured ? { structuredContent: structured } : {}),
     });
   } catch (error) {
     const err = error as { name?: string; code?: string | number; status?: string | number };
@@ -4800,6 +5087,8 @@ export interface GraphToolRegistrationOptions {
   blockedTools?: string;
   /** Point tools that have an endpoints.json mcpApp at their MCP Apps view. */
   mcpApps?: boolean;
+  /** Reject tool calls containing unrecognized parameters instead of silently dropping them. */
+  strictParams?: boolean;
 }
 
 /** What registerGraphTools passes to fit each tool into the connector definition budget. */
@@ -4821,9 +5110,11 @@ function registerGraphToolWithMcp(
   endpointConfig: EndpointConfig | undefined,
   graphClient: GraphClient,
   options: GraphToolRegistrationOptions,
-  budget?: ToolBudgetContext
+  budget?: ToolBudgetContext,
+  availableTools?: GraphToolRegistry
 ): BudgetFitResult | undefined {
   const { authManager, multiAccount = false, accountNames = [] } = options;
+  const strictParams = resolveStrictParams(options.strictParams);
   const userFields = parseUserFields(options.userFields);
   const blockedOperations = buildBlockedOperationMatchers(options.blockedTools);
   const paramSchema: Record<string, z.ZodTypeAny> = {};
@@ -4855,7 +5146,7 @@ function registerGraphToolWithMcp(
   for (const match of pathParamMatches) {
     const pathParamName = match[1];
     if (!(pathParamName in paramSchema)) {
-      paramSchema[pathParamName] = z.string().describe(describePathParam(pathParamName));
+      paramSchema[pathParamName] = z.string().describe(describePathParam(pathParamName, tool.path));
     }
   }
 
@@ -4902,7 +5193,13 @@ function registerGraphToolWithMcp(
     paramSchema['fetchAllPages'] = z
       .boolean()
       .optional()
-      .describe(getFetchAllPagesParamDescription(maxPages, endpointConfig));
+      .describe(
+        getFetchAllPagesParamDescription(
+          maxPages,
+          endpointConfig,
+          (tool.parameters ?? []).map((p) => p.name)
+        )
+      );
   }
 
   if (endpointConfig?.nameFilter) {
@@ -4952,7 +5249,7 @@ function registerGraphToolWithMcp(
 
   // Add timezone parameter for calendar endpoints that support it
   if (endpointConfig?.supportsTimezone) {
-    paramSchema['timezone'] = z.string().optional().describe(TIMEZONE_PARAM_DESCRIPTION);
+    paramSchema['timezone'] = z.string().optional().describe(getTimezoneParamDescription());
   }
 
   // Add expandExtendedProperties parameter for calendar endpoints that support it
@@ -4997,6 +5294,7 @@ function registerGraphToolWithMcp(
 
   const appBinding = options.mcpApps ? endpointConfig?.mcpApp : undefined;
   const appMeta = appBinding ? mcpAppToolMeta(appBinding, tool.alias) : undefined;
+  const outputSchema = graphToolOutputSchema(tool, endpointConfig, graphClient);
 
   // .loose() object, not a raw shape - the SDK wraps raw shapes in z.object()
   // and strips unknown keys before the handler runs, which is exactly how #569's
@@ -5010,6 +5308,10 @@ function registerGraphToolWithMcp(
         z.object(fit?.paramSchema ?? paramSchema).loose(),
         tool.alias
       ),
+      // The operation's success-response schema, for the read-only tools whose result is
+      // the Graph body (opt-in; see lib/output-schema.ts). executeGraphTool asks the
+      // same function, so a tool that declares one always answers structuredContent.
+      ...(outputSchema ? { outputSchema } : {}),
       annotations: {
         title: tool.alias,
         readOnlyHint: isReadOnlyTool,
@@ -5030,7 +5332,9 @@ function registerGraphToolWithMcp(
             authManager,
             blockedOperations,
             'direct',
-            userFields
+            userFields,
+            strictParams,
+            availableTools
           )
         );
       }
@@ -5042,11 +5346,24 @@ function registerGraphToolWithMcp(
         authManager,
         blockedOperations,
         'direct',
-        userFields
+        userFields,
+        strictParams,
+        availableTools
       );
     }
   );
-  if (options.mcpApps) noteMcpAppTool(server, tool.alias, appMeta ? appBinding : undefined);
+  if (options.mcpApps) {
+    const schema = fit?.paramSchema ?? paramSchema;
+    const inventory =
+      endpointConfig?.supportsDraftAttachmentInventory &&
+      schema.select?.safeParse(DRAFT_ATTACHMENT_FIELDS.split(',')).success;
+    noteMcpAppTool(
+      server,
+      tool.alias,
+      appMeta ? appBinding : undefined,
+      inventory ? schema.fetchAllPages?.safeParse(true).success === true : undefined
+    );
+  }
   return fit;
 }
 
@@ -5075,6 +5392,7 @@ export function registerGraphTools(
   const blockedOperations = buildBlockedOperationMatchers(blockedToolsPattern);
   // Give those series a zero baseline now, so increase() can see the first refusal.
   initBlockedOperationSeries([...new Set(blockedOperations.map((m) => m.toolName))]);
+  const strictParams = resolveStrictParams(options.strictParams);
   let enabledToolsRegex: RegExp | undefined;
   if (enabledToolsPattern) {
     try {
@@ -5102,7 +5420,8 @@ export function registerGraphTools(
   const definitionBudget = getToolDefinitionBudget();
   // Keys the fit cache, so a process that flips one of these (tests do) never reuses a
   // stale fit. Mirror every env read the schema build makes: budget, account list,
-  // fetchAllPages presence (MS365_MCP_ALLOW_PAGINATION) and its page cap.
+  // fetchAllPages presence (MS365_MCP_ALLOW_PAGINATION), its page cap and the default time
+  // zone named in the timezone description.
   const budgetContext: ToolBudgetContext = {
     definitionBudget,
     schemaFingerprint: [
@@ -5110,9 +5429,14 @@ export function registerGraphTools(
       multiAccount ? accountNames.join('\0') : '',
       paginationAllowed(),
       getMaxPages(),
+      getDefaultTimezone() ?? '',
     ].join('|'),
   };
   const prunedForBudget: PrunedForBudget[] = [];
+  const registeredGraphTools = new Map<
+    string,
+    { tool: (typeof allEndpoints)[number]; config: EndpointConfig | undefined }
+  >();
 
   for (const tool of allEndpoints) {
     const endpointConfig = endpointsData.find((e) => e.toolName === tool.alias);
@@ -5163,9 +5487,11 @@ export function registerGraphTools(
         tool,
         endpointConfig,
         graphClient,
-        options,
-        budgetContext
+        { ...options, strictParams },
+        budgetContext,
+        registeredGraphTools
       );
+      registeredGraphTools.set(tool.alias, { tool, config: endpointConfig });
       if (fit) {
         servedSchemaBytes += fit.bytesAfter;
         if (fit.appliedStrategy !== null) {
@@ -5203,6 +5529,7 @@ export function registerGraphTools(
     accountNames,
     httpMode,
     userFields,
+    strictParams,
   };
   for (const utility of UTILITY_TOOLS) {
     if (!isUtilityToolAvailable(utility, { readOnly, httpMode, scopeMode, allowedScopesValue }))
@@ -5213,7 +5540,8 @@ export function registerGraphTools(
       // Utility schemas are small and never pruned, but the connector charges for them
       // like any other tool, so they belong in the total. Measure the strict object that
       // gets registered, not a loose one.
-      const inputSchema = z.object(buildUtilitySchema(utility, utilityCtx));
+      const utilitySchema = z.object(buildUtilitySchema(utility, utilityCtx));
+      const inputSchema = strictParams ? utilitySchema.strict() : utilitySchema;
       servedSchemaBytes += measureInputSchemaBytes(inputSchema);
       registerUtilityToolWithMcp(server, utility, utilityCtx, inputSchema);
       registeredCount++;
@@ -5523,6 +5851,7 @@ export function registerDiscoveryTools(
           note: `${name} is not registered as a named tool here, so it cannot be called directly. Invoke it through execute-tool.`,
           example: { tool_name: name, parameters: {} as Record<string, unknown> },
         };
+  const strictParams = resolveStrictParams(options.strictParams);
   let enabledToolsRegex: RegExp | undefined;
   if (enabledTools) {
     try {
@@ -5566,26 +5895,36 @@ export function registerDiscoveryTools(
     if (blockedToolsRegex && blockedToolsRegex.test(u.name)) return false;
     return true;
   });
+  const utilityCtx: UtilityToolContext = {
+    graphClient,
+    authManager,
+    multiAccount,
+    accountNames,
+    httpMode,
+    userFields,
+    strictParams,
+  };
   // Eager selection changes presentation only. The discovery catalogue remains complete,
   // and the existing availability filters run before either execution path is exposed.
   for (const name of eagerNames) {
     try {
       const entry = toolsRegistry.get(name);
       if (entry) {
-        registerGraphToolWithMcp(server, entry.tool, entry.config, graphClient, options);
+        registerGraphToolWithMcp(
+          server,
+          entry.tool,
+          entry.config,
+          graphClient,
+          { ...options, strictParams },
+          undefined,
+          toolsRegistry
+        );
         registeredEagerNames.add(name);
         continue;
       }
       const utility = utilityTools.find((tool) => tool.name === name);
       if (utility) {
-        registerUtilityToolWithMcp(server, utility, {
-          graphClient,
-          authManager,
-          multiAccount,
-          accountNames,
-          httpMode,
-          userFields,
-        });
+        registerUtilityToolWithMcp(server, utility, utilityCtx);
         registeredEagerNames.add(name);
         continue;
       }
@@ -5603,14 +5942,6 @@ export function registerDiscoveryTools(
     `Discovery mode: ${totalCount} tools (${toolsRegistry.size} Graph + ${utilityTools.length} utility)`
   );
 
-  const utilityCtx: UtilityToolContext = {
-    graphClient,
-    authManager,
-    multiAccount,
-    accountNames,
-    httpMode,
-    userFields,
-  };
   const utilityByName = new Map(utilityTools.map((u) => [u.name, u]));
 
   const categoryNames = Object.keys(TOOL_CATEGORIES).join(', ');
@@ -5774,7 +6105,11 @@ export function registerDiscoveryTools(
     'execute-tool',
     {
       description:
-        'Execute a Microsoft Graph API tool by name. Workflow: search-tools → get-tool-schema → execute-tool. Call get-tool-schema first for any tool you have not seen before — passing the wrong shape to parameters will fail validation or return a Graph 400. For list endpoints, prefer modest $top plus $select.',
+        'Execute a Microsoft Graph API tool by name. Workflow: search-tools → get-tool-schema → execute-tool. Call get-tool-schema first for any tool you have not seen before — passing the wrong shape to parameters will fail validation or return a Graph 400. ' +
+        (paginationAllowed()
+          ? 'For list endpoints, prefer modest $top plus $select; when the answer needs every item, pass fetchAllPages: true, still with $select/$filter.'
+          : 'For list endpoints, prefer modest $top plus $select.') +
+        ' A response with @odata.nextLink is not the whole collection.',
       inputSchema: withServedInputSchema(
         z.object({
           tool_name: z
@@ -5808,7 +6143,9 @@ export function registerDiscoveryTools(
           authManager,
           blockedOperations,
           'execute_tool',
-          userFields
+          userFields,
+          strictParams,
+          toolsRegistry
         );
       }
       const utility = utilityByName.get(tool_name);

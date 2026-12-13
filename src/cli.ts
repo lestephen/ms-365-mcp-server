@@ -3,8 +3,13 @@ import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { readEnabledToolsFromFile } from './lib/enabled-tools-file.js';
+import {
+  ACCOUNT_ALLOWED_SCOPES_ENV,
+  parseAccountAllowedScopes,
+} from './lib/account-allowed-scopes.js';
 import { assertSignoffMarkersVisible } from './lib/message-signoff.js';
 import { assertUploadDirsAbsolute } from './lib/upload-dirs.js';
+import { assertDefaultTimezoneValid, DEFAULT_TIMEZONE_ENV } from './lib/default-timezone.js';
 import { getCombinedPresetPattern, listPresets, presetRequiresOrgMode } from './tool-categories.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -74,6 +79,10 @@ program
   .option(
     '--allowed-scopes <scopes>',
     'Limit exposed tools to Graph scopes covered by this whitespace-separated allowlist'
+  )
+  .option(
+    '--account-allowed-scopes <json>',
+    'Limit what individual signed-in accounts may use: a JSON object from an account (email or homeAccountId) to its scopes, e.g. {"me@outlook.com":"User.Read Mail.Read"}; the key "*" covers every account without an entry. Tokens for that account request only those scopes, and tools needing others are refused for it. Accounts not covered keep every scope. Equivalent env var: MS365_MCP_ACCOUNT_ALLOWED_SCOPES.'
   )
   .option(
     '--user-fields <fields>',
@@ -154,12 +163,24 @@ program
     'File download tools (get-mail-message-mime, get-shared-mailbox-message-mime, get-mail-attachment-content, get-shared-mailbox-attachment-content) answer an MCP EmbeddedResource with the file instead of base64 JSON in a text block. Off by default.'
   )
   .option(
+    '--structured-output',
+    "(experimental) Read-only Graph tools declare the operation's response schema as their MCP outputSchema and answer the body as structuredContent next to the text block, for clients that only call schema-typed tools. The result carries the body twice. No effect with --toon. Off by default. Equivalent env var: MS365_MCP_STRUCTURED_OUTPUT=true."
+  )
+  .option(
     '--allow-unauthenticated-discovery',
     'In HTTP mode, allow MCP discovery requests (server/discover, initialize, tools/list, prompts/list, resources/list, ping) without a bearer token, so a gateway can enumerate the tool catalog before any user has authenticated. Non-discovery requests (e.g. tools/call) still require a token. Off by default.'
   )
   .option(
     '--enable-mcp-apps',
-    '(experimental) Show an interactive MCP Apps view for the tools that have one, in hosts that support MCP Apps: a OneDrive/SharePoint file browser for folder listings, and a mail draft view with a Send button for the draft tools. Other hosts ignore it. No effect with --toon. Equivalent env var: MS365_MCP_ENABLE_MCP_APPS=true.'
+    '(experimental) Show an interactive MCP Apps view for the tools that have one, in hosts that support MCP Apps: a OneDrive/SharePoint file browser for folder listings, and a mail draft review with attachment metadata and Send for complete drafts. Other hosts ignore it. No effect with --toon. Equivalent env var: MS365_MCP_ENABLE_MCP_APPS=true.'
+  )
+  .option(
+    '--strict-params',
+    'Reject tool calls that contain unrecognized parameters instead of silently dropping them. Off by default. Equivalent env var: MS365_MCP_STRICT_PARAMS=true.'
+  )
+  .option(
+    '--default-timezone <zone>',
+    'IANA time zone (e.g. Europe/Zurich) that calendar tools return times in when a call has no timezone parameter. Without it, they return UTC. Equivalent env var: MS365_MCP_DEFAULT_TIMEZONE.'
   )
   .addOption(
     // DEPRECATED: kept only so existing deployments that set --base-url or
@@ -201,6 +222,7 @@ export interface CommandOptions {
   enabledTools?: string;
   enabledToolsFile?: string;
   allowedScopes?: string;
+  accountAllowedScopes?: string;
   userFields?: string;
   extraScopes?: string;
   preset?: string;
@@ -225,8 +247,11 @@ export interface CommandOptions {
   trustProxyAuth?: boolean;
   httpLocalFileTools?: boolean;
   blobOutput?: boolean;
+  structuredOutput?: boolean;
   allowUnauthenticatedDiscovery?: boolean;
   enableMcpApps?: boolean;
+  strictParams?: boolean;
+  defaultTimezone?: string;
   publicUrl?: string;
   /** @deprecated use publicUrl */
   baseUrl?: string;
@@ -253,10 +278,22 @@ export function parseArgs(): CommandOptions {
   if (options.blobOutput) {
     process.env.MS365_MCP_BLOB_OUTPUT = 'true';
   }
+  // Same for structured output, which lib/output-schema.ts reads per registration
+  if (options.structuredOutput) {
+    process.env.MS365_MCP_STRUCTURED_OUTPUT = 'true';
+  }
   // Markup in a marker is allowed (e.g. a coloured <span>), but refuse to start
   // with one that renders as empty text - html sends would look unsigned.
   assertSignoffMarkersVisible();
   assertUploadDirsAbsolute();
+  // Same fold for the default time zone, which graph-tools.ts reads per calendar call
+  if (typeof options.defaultTimezone === 'string') {
+    if (options.defaultTimezone.trim() === '') {
+      throw new Error('--default-timezone was provided but is empty.');
+    }
+    process.env[DEFAULT_TIMEZONE_ENV] = options.defaultTimezone.trim();
+  }
+  assertDefaultTimezoneValid();
 
   if (options.listPresets) {
     const presets = listPresets();
@@ -343,6 +380,22 @@ export function parseArgs(): CommandOptions {
         'Provide one or more whitespace-separated scopes, or omit it to use tool-derived scopes.'
     );
     process.exit(1);
+  }
+
+  if (
+    options.accountAllowedScopes === undefined &&
+    process.env[ACCOUNT_ALLOWED_SCOPES_ENV] !== undefined
+  ) {
+    options.accountAllowedScopes = process.env[ACCOUNT_ALLOWED_SCOPES_ENV];
+  }
+
+  if (options.accountAllowedScopes !== undefined) {
+    try {
+      parseAccountAllowedScopes(options.accountAllowedScopes);
+    } catch (error) {
+      console.error(`Error: ${(error as Error).message}`);
+      process.exit(1);
+    }
   }
 
   if (options.userFields === undefined && process.env.MS365_MCP_USER_FIELDS !== undefined) {
@@ -520,6 +573,13 @@ export function parseArgs(): CommandOptions {
     process.env.MS365_MCP_ENABLE_MCP_APPS === '1'
   ) {
     options.enableMcpApps = true;
+  }
+
+  if (
+    process.env.MS365_MCP_STRICT_PARAMS === 'true' ||
+    process.env.MS365_MCP_STRICT_PARAMS === '1'
+  ) {
+    options.strictParams = true;
   }
 
   // Handle cloud type - CLI option takes precedence over environment variable

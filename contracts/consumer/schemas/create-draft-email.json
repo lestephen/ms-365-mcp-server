@@ -446,6 +446,20 @@
       },
       "additionalProperties": true
     },
+    "select": {
+      "description": "Comma-separated fields to return, e.g. id,subject,from,receivedDateTime",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
     "includeHeaders": {
       "description": "Include response headers (including ETag) in the response metadata",
       "type": "boolean"
