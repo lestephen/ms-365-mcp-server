@@ -10,6 +10,7 @@ import {
 } from '../src/graph-tools.js';
 import logger from '../src/logger.js';
 import MicrosoftGraphServer from '../src/server.js';
+import { enableMetrics, metricsText, registry } from '../src/metrics.js';
 
 const clients: Client[] = [];
 
@@ -550,6 +551,54 @@ describe('strict-params mode (issue #861)', () => {
         parameters: ['userId'],
       });
       expect(graphRequest).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('EKI: refusals are counted in tool-call metrics', () => {
+    async function errorCount(tool: string, route: string): Promise<number> {
+      const line = (await metricsText())
+        .split('\n')
+        .find(
+          (l) =>
+            l.startsWith('ms365_mcp_tool_calls_total{') &&
+            l.includes(`tool="${tool}"`) &&
+            l.includes(`route="${route}"`) &&
+            l.includes('outcome="error"')
+        );
+      return line ? Number(line.split(' ').pop()) : 0;
+    }
+
+    it('records unknown-parameter and invalid-query refusals on Graph and utility tools', async () => {
+      registry.resetMetrics();
+      enableMetrics();
+      const { client, graphRequest } = await connectMcp(
+        { orgMode: true, enabledTools: toolFilter, strictParams: true },
+        true
+      );
+
+      // Unsupported OData option: refused even without strict mode, so it must be counted
+      await client.callTool({
+        name: 'execute-tool',
+        arguments: { tool_name: 'get-mail-message', parameters: { messageId: 'm1', $format: 'x' } },
+      });
+      // Unknown parameter on a Graph tool (strict mode)
+      await client.callTool({
+        name: 'execute-tool',
+        arguments: { tool_name: 'list-mail-messages', parameters: { userId: 'u@example.com' } },
+      });
+      // Unknown parameter on a utility tool (strict mode)
+      await client.callTool({
+        name: 'execute-tool',
+        arguments: {
+          tool_name: 'download-bytes',
+          parameters: { target: '/me/photo/$value', userId: 'u@example.com' },
+        },
+      });
+
+      expect(graphRequest).not.toHaveBeenCalled();
+      expect(await errorCount('get-mail-message', 'execute_tool')).toBe(1);
+      expect(await errorCount('list-mail-messages', 'execute_tool')).toBe(1);
+      expect(await errorCount('download-bytes', 'execute_tool')).toBe(1);
     });
   });
 

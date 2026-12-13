@@ -3351,16 +3351,17 @@ async function executeUtilityTool(
   // (a utility reached through execute-tool is not a direct call).
   // Strict params (upstream #868) checks against the schema as registered, which here
   // includes the EKI confirm parameter on mutating utilities.
+  const requestId = randomUUID();
+  const startedAt = Date.now();
+  const elapsed = () => (Date.now() - startedAt) / 1000;
   if (ctx.strictParams) {
     const allowedParams = buildUtilitySchema(utility, ctx);
     const unrecognizedParams = Object.keys(params).filter((key) => !hasOwn(allowedParams, key));
     if (unrecognizedParams.length > 0) {
+      recordToolCall(utility.name, route, 'error', elapsed());
       return unknownParametersError(utility.name, unrecognizedParams);
     }
   }
-  const requestId = randomUUID();
-  const startedAt = Date.now();
-  const elapsed = () => (Date.now() - startedAt) / 1000;
   const upn = getUserIdentityForAudit(getRequestTokens()?.accessToken);
   if (isConfirmGateEnabled() && utility.mutatesState && params.confirm !== true) {
     logger.warn(`Refusing destructive utility ${utility.name}: missing confirm: true`);
@@ -3987,7 +3988,7 @@ async function executeGraphTool(
             ? queryParameterSchema(queryDef.name, queryDef.schema ?? z.any(), config)
             : undefined;
         if (!schema || !schema.safeParse(paramValue).success) {
-          return {
+          return finish({
             content: [
               {
                 type: 'text',
@@ -4008,7 +4009,7 @@ async function executeGraphTool(
               },
             ],
             isError: true,
-          };
+          });
         }
       }
 
@@ -4171,7 +4172,7 @@ async function executeGraphTool(
         unrecognizedParams,
         availableTools
       );
-      return unknownParametersError(tool.alias, unrecognizedParams, suggestedTool);
+      return finish(unknownParametersError(tool.alias, unrecognizedParams, suggestedTool));
     }
 
     // encodeURIComponent leaves "." alone and skipEncoding values go in raw, so a path
