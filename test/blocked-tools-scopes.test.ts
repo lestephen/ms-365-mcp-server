@@ -47,14 +47,14 @@ describe('blocked tools do not contribute scopes', () => {
 
   it('drops Mail.Send when every send tool is blocked', () => {
     const withSends = buildScopesFromEndpoints(true, undefined, false);
-    const withoutSends = buildScopesFromEndpoints(true, undefined, false, BLOCKED);
+    const withoutSends = buildScopesFromEndpoints(true, undefined, false, false, BLOCKED);
 
     expect(withSends).toContain('Mail.Send');
     expect(withoutSends).not.toContain('Mail.Send');
   });
 
   it('keeps the scopes the remaining tools still need', () => {
-    const scopes = buildScopesFromEndpoints(true, undefined, false, BLOCKED);
+    const scopes = buildScopesFromEndpoints(true, undefined, false, false, BLOCKED);
     // Drafting still has to work: create-draft-email needs mailbox write access.
     expect(scopes).toContain('Mail.ReadWrite');
     // Unrelated surfaces must be untouched.
@@ -63,7 +63,7 @@ describe('blocked tools do not contribute scopes', () => {
 
   it('is a no-op when nothing is blocked', () => {
     const a = buildScopesFromEndpoints(true, undefined, false);
-    const b = buildScopesFromEndpoints(true, undefined, false, undefined);
+    const b = buildScopesFromEndpoints(true, undefined, false, false, undefined);
     expect(b).toEqual(a);
   });
 
@@ -119,7 +119,7 @@ describe('blocked tools do not contribute scopes', () => {
     // guardrail that must fail closed is registration, which compileBlockedToolsRegex
     // already makes fatal at startup, so by the time scopes are built the pattern has
     // been validated.
-    const scopes = buildScopesFromEndpoints(true, undefined, false, '([bad');
+    const scopes = buildScopesFromEndpoints(true, undefined, false, false, '([bad');
     expect(scopes.length).toBeGreaterThan(0);
     expect(scopes).toContain('Mail.Send');
   });
@@ -163,7 +163,7 @@ describe('authorize-route scopes cannot exceed what the tool surface permits', (
   });
 
   it('falls back to the derived scopes when the client requests none', () => {
-    const derived = buildScopesFromEndpoints(true, undefined, false, BLOCKED);
+    const derived = buildScopesFromEndpoints(true, undefined, false, false, BLOCKED);
 
     expect(resolveAuthorizeScopes({ orgMode: true, blockedTools: BLOCKED })).toEqual(derived);
     expect(resolveAuthorizeScopes({ orgMode: true, blockedTools: BLOCKED }, '')).toEqual(derived);

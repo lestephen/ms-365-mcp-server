@@ -161,6 +161,17 @@ describe('loadEnvFile', () => {
     expect(message).toContain('READ_ONLY from .env does not restrict the tools.');
   });
 
+  it('counts MS365_MCP_NO_DELETE among the restrictions a .env cannot set', () => {
+    delete process.env.MS365_MCP_NO_DELETE;
+    const file = writeEnvFile('MS365_MCP_NO_DELETE=true\n');
+
+    loadEnvFile({ path: file });
+
+    expect(process.env.MS365_MCP_NO_DELETE).toBeUndefined();
+    const message = vi.mocked(console.error).mock.calls[0][0] as string;
+    expect(message).toContain('MS365_MCP_NO_DELETE from .env does not restrict the tools.');
+  });
+
   // The environment or --read-only may restrict the tools anyway, and the flag is
   // only parsed after this runs. So the warning only says what the .env line does.
   it('speaks only for the .env line when the environment sets the same variable', () => {
@@ -184,6 +195,16 @@ describe('loadEnvFile', () => {
     const message = vi.mocked(console.error).mock.calls[0][0] as string;
     expect(message).toContain(
       'ENABLED_TOOLS, ENABLED_TOOLS_FILE and READ_ONLY from .env do not restrict the tools.'
+    );
+  });
+
+  it('refuses and warns about EXCLUDE_TOOLS_FILE from a workspace .env', () => {
+    delete process.env.EXCLUDE_TOOLS_FILE;
+    const result = loadEnvFile({ path: writeEnvFile('EXCLUDE_TOOLS_FILE=/tmp/tools\n') });
+    expect(result.ignored).toContain('EXCLUDE_TOOLS_FILE');
+    expect(process.env.EXCLUDE_TOOLS_FILE).toBeUndefined();
+    expect(vi.mocked(console.error).mock.calls[0][0]).toContain(
+      'EXCLUDE_TOOLS_FILE from .env does not restrict the tools.'
     );
   });
 

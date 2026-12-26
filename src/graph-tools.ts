@@ -70,7 +70,11 @@ import {
   withServedInputSchema,
   type BudgetFitResult,
 } from './lib/body-schema-budget.js';
-import { isDestructiveOperation } from './lib/destructive-ops.js';
+import {
+  isDestructiveOperation,
+  isOperationAllowed,
+  type ToolAccess,
+} from './lib/destructive-ops.js';
 import {
   CONFIRM_PARAM_DESCRIPTION,
   DEFAULT_MAX_PAGES,
@@ -81,13 +85,14 @@ import {
   getMaxPages,
   isFetchAllPagesApplicable,
   isSkiptokenApplicable,
-  DELTA_TOKEN_PARAM_DESCRIPTION,
+  getDeltaTokenParamDescription,
   MEMBER_NAME_PARAM_DESCRIPTION,
   paginationAllowed,
   positiveIntFromEnv,
   SKIPTOKEN_PARAM_DESCRIPTION,
   getTimezoneParamDescription,
   IF_MATCH_PARAM_DESCRIPTION,
+  type DeltaTokenConfig,
 } from './lib/param-descriptions.js';
 import { getDefaultTimezone } from './lib/default-timezone.js';
 import { graphToolOutputSchema, structuredContentFromText } from './lib/output-schema.js';
@@ -219,14 +224,18 @@ interface EndpointConfig {
   defaultSelect?: string;
   maxTop?: number; // Upper bound for $top, enforced in the schema
   nameFilter?: boolean; // Adds a `name` param that filters the returned members by displayName/email
-  // Adds a `token` param: Graph pages and resumes this delta query with token=, not $skiptoken
-  deltaToken?: boolean;
+  // Adds a `token` param that takes a delta tool's deltaLink back. true: Graph pages and resumes
+  // with token=. "$deltatoken": it resumes with that and pages with $skiptoken (Outlook, To Do)
+  deltaToken?: DeltaTokenConfig;
   // Sends $search as search= (no $), the form Graph documents here. Only that form takes *
   plainSearch?: boolean;
   // Sends Prefer: HonorNonIndexedQueriesWarningMayFailRandomly with a $filter or $orderby.
   // Without it Graph 400s a SharePoint list query on a column that has no index (#852)
   honorNonIndexedQueries?: boolean;
   mentionShorthand?: boolean; // Rewrites <at user-id="..."> in the message body into Graph mentions
+  // Infers @odata.type (#microsoft.graph.fileAttachment / itemAttachment / referenceAttachment)
+  // when omitted on polymorphic /attachments POST bodies (#abstract attachment base schema).
+  inferAttachmentODataType?: boolean;
   // MCP Apps view (src/apps/<view>.html and .js) that hosts render for this tool's results
   // under --enable-mcp-apps. tools names the tools the view may call, by role; a role
   // reaches the view only when its tool is registered too.
@@ -609,13 +618,13 @@ function normalizeSearchQueryParam(
  * calendar links page with $skip instead, so that value goes out as $skip
  * (https://learn.microsoft.com/en-us/graph/query-parameters). A link carrying neither is
  * refused: forwarding it hands Graph a garbage cursor, and dropping it would return the
- * first page as though it were the next one. Delta tools whose links page with a token=
- * value land there too; they take that link in their own `token` param (deltaToken).
+ * first page as though it were the next one. A deltaLink, and a nextLink that pages with
+ * token=, land there too; delta tools take those in their own `token` param (deltaToken).
  */
 function normalizeSkiptokenQueryParam(
   queryParams: Record<string, string>,
   toolAlias: string,
-  deltaToken = false
+  deltaToken: DeltaTokenConfig = false
 ): CallToolResult | undefined {
   const raw = queryParams['$skiptoken'];
   if (raw === undefined) return;
@@ -624,6 +633,7 @@ function normalizeSkiptokenQueryParam(
   let token = raw.trim();
   if (token === '') return;
 
+  const belongsInToken = deltaToken && /token=[^&]/i.test(token);
   const cursorlessLink = (): CallToolResult => {
     logger.warn(`Refusing ${toolAlias}: 'skiptoken' has no $skiptoken or $skip to page with`);
     return {
@@ -635,12 +645,12 @@ function normalizeSkiptokenQueryParam(
             tool: toolAlias,
             message:
               'The value passed as skiptoken has no $skiptoken or $skip to page with.' +
-              (deltaToken
-                ? ' This tool pages and resumes with a token= link: pass that link as token instead of skiptoken.'
-                : ' Delta tools that page with a token= link take it in their token parameter, where they have one.') +
-              (paginationAllowed()
-                ? ' Remove skiptoken and retry with fetchAllPages set to true to follow the link, or remove it for the first page.'
-                : ' Remove skiptoken and retry for the first page.'),
+              (belongsInToken
+                ? ' On this tool, pass that link as token instead of skiptoken.'
+                : ' Delta tools that page with a token= link take it in their token parameter, where they have one.' +
+                  (paginationAllowed()
+                    ? ' Remove skiptoken and retry with fetchAllPages set to true to follow the link, or remove it for the first page.'
+                    : ' Remove skiptoken and retry for the first page.')),
           }),
         },
       ],
@@ -684,15 +694,18 @@ function normalizeSkiptokenQueryParam(
  * (https://learn.microsoft.com/en-us/graph/api/driveitem-delta). A link with a $deltatoken
  * instead resends that. A link carrying neither is refused rather than starting a full
  * enumeration the caller did not ask for.
+ *
+ * With deltaToken "$deltatoken" it takes the deltaLink or the bare token, sent as $deltatoken.
+ * Graph ignores token= there and answers latest with a full sync, both without an error, so
+ * latest is refused too (#907).
  */
 function normalizeDeltaTokenParam(
   raw: unknown,
   queryParams: Record<string, string>,
-  toolAlias: string
+  toolAlias: string,
+  deltaToken: DeltaTokenConfig
 ): CallToolResult | undefined {
   if (raw === undefined || raw === null) return;
-  let token = `${raw}`.trim();
-  if (token === '') return;
 
   const invalidToken = (): CallToolResult => {
     logger.warn(`Refusing ${toolAlias}: 'token' has no token value to resume from`);
@@ -704,7 +717,9 @@ function normalizeDeltaTokenParam(
             error: 'invalid_delta_token',
             tool: toolAlias,
             message:
-              'The value passed as token has no token= value. Pass the @odata.nextLink or @odata.deltaLink this tool returned, the bare token from it, or latest. Remove token to enumerate from the start.',
+              deltaToken === '$deltatoken'
+                ? 'token takes the @odata.deltaLink from the last sync, or the bare token from it. An @odata.nextLink goes in skiptoken. Remove token to start a new sync. There is no latest: to leave out older items, give that new sync a filter or start date, where the tool takes one.'
+                : 'The value passed as token has no token= value. Pass the @odata.nextLink or @odata.deltaLink this tool returned, the bare token from it, or latest. Remove token to enumerate from the start.',
           }),
         },
       ],
@@ -712,12 +727,29 @@ function normalizeDeltaTokenParam(
     };
   };
 
+  // execute-tool passes values unchecked, and an empty array would read as no token
+  if (typeof raw !== 'string') return invalidToken();
+  let token = raw.trim();
+  if (token === '') return;
+
+  const deltatoken = token.match(/(?:^|[?&])(?:\$|%24)deltatoken=([^&#]*)/i)?.[1];
+  if (deltaToken === '$deltatoken') {
+    // skiptoken says to keep the other arguments, so page two of a resumed sync still has
+    // token. The page link holds the sync state, and Graph refuses a request with both
+    if (queryParams['$skiptoken'] !== undefined) return;
+    // Another link, or a piece of one such as $skiptoken=..., is not a bare token
+    const isBare = !/:\/\/|[?(]|^(?:\$|%24)?\w*(?:token|skip)=/i.test(token);
+    const state = decodeOnce(deltatoken ?? (isBare ? token : '')).trim();
+    if (state === '' || /^latest$/i.test(state)) return invalidToken();
+    queryParams['$deltatoken'] = state;
+    return;
+  }
+
   // Anchored on the start or a separator, so $deltatoken= and $skiptoken= are not read as token=
   const marker = token.match(/(?:^|[?&(,])token=(?:'([^']*)'|([^&)#']*))/i);
   if (marker) {
     token = marker[1] ?? marker[2];
   } else if (/:\/\/|[?(]/.test(token)) {
-    const deltatoken = token.match(/(?:^|[?&])(?:\$|%24)deltatoken=([^&#]*)/i)?.[1];
     if (!deltatoken) return invalidToken();
     queryParams['$deltatoken'] = decodeOnce(deltatoken);
     return;
@@ -800,6 +832,33 @@ function findUserScopedTwinTool(
     }
   }
   return undefined;
+}
+
+const CALENDAR_VIEW_PATH = /^\/(?:me|users\/[^/]+)(?:\/calendars\/[^/]+)?\/calendarView$/i;
+
+/**
+ * Graph's calendarView answers a $filter on subject with 500 ErrorInternalServerError
+ * (System.NullReferenceException) as soon as one event of the window has a null subject;
+ * the same filter passes on a window without such an event. Leading the filter with
+ * `subject ne null` makes it pass; the guard has no effect anywhere else in the filter.
+ * A filter that already compares subject to null is left as written.
+ */
+function guardCalendarViewSubjectFilter(
+  queryParams: Record<string, string>,
+  tool: (typeof allEndpoints)[number]
+): void {
+  const filter = queryParams['$filter']?.trim();
+  if (!filter || tool.method.toUpperCase() !== 'GET' || !CALENDAR_VIEW_PATH.test(tool.path)) {
+    return;
+  }
+  const outsideLiterals = filter.replace(/'(?:[^']|'')*'/g, "''");
+  if (
+    !/\bsubject\b/i.test(outsideLiterals) ||
+    /\bsubject\s+(?:eq|ne)\s+null\b/i.test(outsideLiterals)
+  ) {
+    return;
+  }
+  queryParams['$filter'] = `subject ne null and (${filter})`;
 }
 
 function unknownParametersError(
@@ -1343,6 +1402,7 @@ function missingToolScopes(
 
 function collectDeniedToolPolicies(options: {
   readOnly: boolean;
+  noDelete: boolean;
   scopeMode: ScopeMode;
   enabledToolsRegex?: RegExp;
   allowedScopesValue?: string;
@@ -1357,8 +1417,7 @@ function collectDeniedToolPolicies(options: {
       continue;
     }
 
-    const method = tool.method.toUpperCase();
-    if (options.readOnly && method !== 'GET' && !(method === 'POST' && endpointConfig?.readOnly)) {
+    if (!isOperationAllowed(tool.method, endpointConfig, options)) {
       continue;
     }
 
@@ -3565,6 +3624,25 @@ function findOpaqueSubrequestBodies(body: unknown): string[] {
 }
 
 /**
+ * Infers Graph's polymorphic attachment `@odata.type` when an MCP client strips or omits it,
+ * preventing `422 Cannot process input of abstract type 'microsoft.graph.attachment'`.
+ */
+export function applyInferredAttachmentODataType(body: unknown): unknown {
+  if (!isPlainObject(body)) return body;
+  if (Object.keys(body).some((k) => k.toLowerCase() === '@odata.type')) return body;
+  if (typeof body.contentBytes === 'string') {
+    return { '@odata.type': '#microsoft.graph.fileAttachment', ...body };
+  }
+  if (isPlainObject(body.item)) {
+    return { '@odata.type': '#microsoft.graph.itemAttachment', ...body };
+  }
+  if (typeof body.sourceUrl === 'string') {
+    return { '@odata.type': '#microsoft.graph.referenceAttachment', ...body };
+  }
+  return body;
+}
+
+/**
  * graph-batch forwards whatever subrequest URLs it is handed, so the user-field allowlist
  * has to be applied to each one rather than to the batch as a whole. Returns the fields
  * kept per subrequest id, which is what the matching subresponses are then projected to.
@@ -4000,9 +4078,13 @@ async function executeGraphTool(
                     : 'This endpoint does not support this query parameter.',
                   ...(!schema && config?.queryParams
                     ? {
-                        supported: config.queryParams.map(
-                          (name) => findQueryParameter(parameterDefinitions, name)?.wireName ?? name
-                        ),
+                        supported: [
+                          ...config.queryParams.map(
+                            (name) =>
+                              findQueryParameter(parameterDefinitions, name)?.wireName ?? name
+                          ),
+                          ...(config.deltaToken ? ['token'] : []),
+                        ],
                       }
                     : {}),
                 }),
@@ -4449,6 +4531,10 @@ async function executeGraphTool(
       }
     }
 
+    if (config?.inferAttachmentODataType) {
+      body = applyInferredAttachmentODataType(body);
+    }
+
     const skiptokenError = normalizeSkiptokenQueryParam(
       queryParams,
       tool.alias,
@@ -4456,7 +4542,12 @@ async function executeGraphTool(
     );
     if (skiptokenError) return skiptokenError;
     if (config?.deltaToken) {
-      const deltaTokenError = normalizeDeltaTokenParam(params.token, queryParams, tool.alias);
+      const deltaTokenError = normalizeDeltaTokenParam(
+        params.token,
+        queryParams,
+        tool.alias,
+        config.deltaToken
+      );
       if (deltaTokenError) return deltaTokenError;
     }
 
@@ -4470,6 +4561,7 @@ async function executeGraphTool(
     clampTopQueryParam(queryParams);
     const searchError = normalizeSearchQueryParam(queryParams, tool.path, tool.alias);
     if (searchError) return searchError;
+    guardCalendarViewSubjectFilter(queryParams, tool);
 
     const preferValues: string[] = [];
 
@@ -4493,6 +4585,13 @@ async function executeGraphTool(
       (queryParams['$filter']?.trim() || queryParams['$orderby']?.trim())
     ) {
       preferValues.push('HonorNonIndexedQueriesWarningMayFailRandomly');
+    }
+
+    // On these tools $top ends the whole sync: Graph hands out a deltaLink and never sends the
+    // rest. Learn documents odata.maxpagesize as their page size (#907)
+    if (config?.deltaToken === '$deltatoken' && queryParams['$top'] !== undefined) {
+      preferValues.push(`odata.maxpagesize=${queryParams['$top']}`);
+      delete queryParams['$top'];
     }
 
     if (preferValues.length > 0) {
@@ -5074,6 +5173,8 @@ export interface GraphToolRegistrationOptions {
   /** Receives unavailable eager selections; hosts can deduplicate diagnostics across requests. */
   onUnavailableEagerTool?: (name: string) => void;
   readOnly?: boolean;
+  /** --no-delete: hide every HTTP DELETE tool and graph-batch. */
+  noDelete?: boolean;
   enabledTools?: string;
   orgMode?: boolean;
   appMode?: boolean;
@@ -5212,7 +5313,10 @@ function registerGraphToolWithMcp(
 
   // Replaces any generated `token` too, whose description does not say what to pass
   if (endpointConfig?.deltaToken) {
-    paramSchema['token'] = z.string().optional().describe(DELTA_TOKEN_PARAM_DESCRIPTION);
+    paramSchema['token'] = z
+      .string()
+      .optional()
+      .describe(getDeltaTokenParamDescription(endpointConfig.deltaToken));
   }
 
   // Add account parameter for multi-account mode.
@@ -5374,6 +5478,7 @@ export function registerGraphTools(
 ): number {
   const {
     readOnly = false,
+    noDelete = false,
     enabledTools: enabledToolsPattern,
     orgMode = false,
     appMode = false,
@@ -5410,6 +5515,7 @@ export function registerGraphTools(
   const scopeMode = scopeModeFor({ orgMode, appMode });
   const deniedTools = collectDeniedToolPolicies({
     readOnly,
+    noDelete,
     scopeMode,
     enabledToolsRegex,
     allowedScopesValue,
@@ -5446,16 +5552,10 @@ export function registerGraphTools(
       continue;
     }
 
-    const method = tool.method.toUpperCase();
-    if (readOnly && method !== 'GET') {
-      // Allow POST endpoints that are explicitly marked as readOnly in endpoints.json
-      // (e.g. get-schedule, find-meeting-times which are read-only queries via POST).
-      // PATCH/DELETE are always blocked in read-only mode.
-      if (!(method === 'POST' && endpointConfig?.readOnly)) {
-        logger.info(`Skipping write operation ${tool.alias} in read-only mode`);
-        skippedCount++;
-        continue;
-      }
+    if (!isOperationAllowed(tool.method, endpointConfig, { readOnly, noDelete })) {
+      logger.info(`Skipping ${tool.alias} in ${readOnly ? 'read-only' : 'no-delete'} mode`);
+      skippedCount++;
+      continue;
     }
 
     if (enabledToolsRegex && !enabledToolsRegex.test(tool.alias)) {
@@ -5558,6 +5658,7 @@ export function registerGraphTools(
   const surfaceKey = [
     budgetContext.schemaFingerprint,
     readOnly,
+    noDelete,
     scopeMode,
     enabledToolsPattern ?? '',
     allowedScopesValue ?? '',
@@ -5652,7 +5753,7 @@ function logBudgetSummary(
 }
 
 export function buildToolsRegistry(
-  readOnly: boolean,
+  access: boolean | ToolAccess,
   mode: boolean | ScopeMode,
   enabledToolsRegex?: RegExp,
   allowedScopesValue?: string,
@@ -5664,6 +5765,8 @@ export function buildToolsRegistry(
     { tool: (typeof api.endpoints)[0]; config: EndpointConfig | undefined }
   >();
   const allowedScopes = parseAllowedScopes(allowedScopesValue);
+  // A bare boolean is the read-only flag, as callers passed before --no-delete.
+  const toolAccess: ToolAccess = typeof access === 'boolean' ? { readOnly: access } : access;
 
   for (const tool of allEndpoints) {
     const endpointConfig = endpointsData.find((e) => e.toolName === tool.alias);
@@ -5672,11 +5775,8 @@ export function buildToolsRegistry(
       continue;
     }
 
-    const method = tool.method.toUpperCase();
-    if (readOnly && method !== 'GET') {
-      if (!(method === 'POST' && endpointConfig?.readOnly)) {
-        continue;
-      }
+    if (!isOperationAllowed(tool.method, endpointConfig, toolAccess)) {
+      continue;
     }
 
     if (enabledToolsRegex && !enabledToolsRegex.test(tool.alias)) {
@@ -5816,6 +5916,7 @@ export function registerDiscoveryTools(
 ): void {
   const {
     readOnly = false,
+    noDelete = false,
     enabledTools,
     orgMode = false,
     appMode = false,
@@ -5868,13 +5969,14 @@ export function registerDiscoveryTools(
   const scopeMode = scopeModeFor({ orgMode, appMode });
   const deniedTools = collectDeniedToolPolicies({
     readOnly,
+    noDelete,
     scopeMode,
     enabledToolsRegex,
     allowedScopesValue,
     httpMode,
   });
   const toolsRegistry = buildToolsRegistry(
-    readOnly,
+    { readOnly, noDelete },
     scopeMode,
     enabledToolsRegex,
     allowedScopesValue,
@@ -6066,7 +6168,7 @@ export function registerDiscoveryTools(
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ ...schema, invocation: invocationFor(tool_name) }, null, 2),
+              text: JSON.stringify({ ...schema, invocation: invocationFor(tool_name) }),
             },
           ],
         };
@@ -6081,7 +6183,7 @@ export function registerDiscoveryTools(
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ ...schema, invocation: invocationFor(tool_name) }, null, 2),
+              text: JSON.stringify({ ...schema, invocation: invocationFor(tool_name) }),
             },
           ],
         };

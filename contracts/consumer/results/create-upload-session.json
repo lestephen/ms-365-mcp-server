@@ -31,7 +31,7 @@
     "content": [
       {
         "type": "text",
-        "text": "{\n  \"expirationDateTime\": \"2030-01-02T00:00:00.000Z\",\n  \"nextExpectedRanges\": [\n    \"0-\"\n  ],\n  \"uploadUrl\": \"https://contoso.sharepoint.com/sites/Engineering/_api/v2.0/drives/b!-RIj2DuyvEyV1T4NlOaMHk8XkS_I8MdFlUCq1BlcjgmhRfAj3-Z8RY2VpuvV_tpd/items/01BYE5RZ4CRXQ6WJOY7FDLFBYAHWQMGP6S:/General%20Arrangement%20Rev%20C.pdf:/uploadSession?guid='1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9'&overwrite=False&rename=True&dc=0&tempauth=v1.eyJzaXRlaWQiOiJleGFtcGxlIn0.c2lnbmF0dXJl\"\n}"
+        "text": "{\"expirationDateTime\":\"2030-01-02T00:00:00.000Z\",\"nextExpectedRanges\":[\"0-\"],\"uploadUrl\":\"https://contoso.sharepoint.com/sites/Engineering/_api/v2.0/drives/b!-RIj2DuyvEyV1T4NlOaMHk8XkS_I8MdFlUCq1BlcjgmhRfAj3-Z8RY2VpuvV_tpd/items/01BYE5RZ4CRXQ6WJOY7FDLFBYAHWQMGP6S:/General%20Arrangement%20Rev%20C.pdf:/uploadSession?guid='1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9'&overwrite=False&rename=True&dc=0&tempauth=v1.eyJzaXRlaWQiOiJleGFtcGxlIn0.c2lnbmF0dXJl\"}"
       }
     ]
   },

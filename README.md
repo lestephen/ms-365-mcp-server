@@ -149,6 +149,7 @@ The `--list-permissions` JSON includes:
 - `toolPermissions`: permissions implied by the tool surface before `--allowed-scopes` filtering
 - `effectivePermissions`: permissions implied by the tools that remain enabled after `--allowed-scopes`
 - `permissions`: legacy alias for `effectivePermissions`, kept for compatibility with existing scripts
+- `filter`: the effective tool-name regex, including any file-based exclusions, when configured
 - `allowedScopes`: the configured scope allowlist, when provided
 - `disabledTools`: tools hidden because their required Graph scopes are not covered by `allowedScopes`
 - `missingAllowedScopesForTools`: unique missing scopes across disabled tools
@@ -156,7 +157,7 @@ The `--list-permissions` JSON includes:
 
 ### Allowed Scopes
 
-By default, MSAL requests the scopes implied by the enabled tools, and the tool surface is controlled by `--enabled-tools`, `--enabled-tools-file`, `--preset`, `--org-mode`, and `--read-only`.
+By default, MSAL requests the scopes implied by the enabled tools, and the tool surface is controlled by `--enabled-tools`, `--enabled-tools-file`, `--exclude-tools-file`, `--preset`, `--org-mode`, `--read-only`, and `--no-delete`.
 
 Enterprise and headless deployments can narrow the tool surface and the requested scopes with `--allowed-scopes` or `MS365_MCP_ALLOWED_SCOPES`. When configured, the server first computes the normal tool surface, then hides Graph tools whose required scopes are not covered by the allowlist. OAuth metadata and login flows request the effective permissions for the tools that remain enabled.
 
@@ -180,7 +181,27 @@ drive|download-bytes
 npx @softeria/ms-365-mcp-server --org-mode --enabled-tools-file ./tools.txt
 ```
 
-CLI value takes precedence over `MS365_MCP_ALLOWED_SCOPES`; if neither is set, the default tool-derived scope behavior is unchanged. Supplying an empty value fails at startup so deployments do not accidentally fall back to a wider tool surface.
+To exclude tools, use `--exclude-tools-file` / `EXCLUDE_TOOLS_FILE` with one case-insensitive regex per line. Blank lines and whole-line `#` comments are ignored. Exclusions narrow the final inclusion filter or preset, and apply even when `--discovery` or `--eager-tools` is enabled. Excluded Graph, utility, and account tools are unavailable by name, and excluded Graph tools do not contribute to the tool-derived login scopes. For example, to remove folder deletion and all mail-sending tools from the `mail` preset:
+
+```text
+# exclude-tools.txt
+^delete-mail-folder$
+^send-mail$
+^reply-mail-message$
+^reply-all-mail-message$
+^forward-mail-message$
+^send-draft-message$
+```
+
+```bash
+npx @softeria/ms-365-mcp-server --preset mail --exclude-tools-file ./exclude-tools.txt
+```
+
+An empty or comment-only file excludes nothing. Each regex is checked independently against the full catalogue of known tools. An unreadable file, invalid regex, or pattern that matches no tools stops startup. Put comments on their own lines. A non-empty `EXCLUDE_TOOLS_FILE` takes precedence over the CLI exclusion file; an empty environment value is ignored.
+
+The exclusion list controls the MCP tool surface. `graph-batch` can call arbitrary Graph endpoints, and `download-bytes` and `download-bytes-to-file` can read any relative Graph binary path the account has access to, including data whose dedicated read tools are excluded. Exclude these generic tools as needed and configure the account's Graph permissions. New tools introduced in future releases remain available unless they match an exclusion or are filtered by another option. Review exclusions when upgrading.
+
+`--allowed-scopes` takes precedence over `MS365_MCP_ALLOWED_SCOPES`; if neither is set, the default tool-derived scope behavior is unchanged. Supplying an empty value fails at startup so deployments do not accidentally fall back to a wider tool surface.
 
 Scope coverage is hierarchy-aware: for example, `Mail.ReadWrite` covers tools that require `Mail.Read`, and `Files.ReadWrite.All` covers tools that require `Files.Read`.
 
@@ -554,7 +575,7 @@ With these configured, the server will use your custom Azure app instead of the 
 > **Note**: `.env` is read from the directory the server is started in, and the MCP client decides what
 > that is. Only `MS365_MCP_CLIENT_ID`, `MS365_MCP_CLIENT_SECRET`, `MS365_MCP_TENANT_ID` and
 > `MS365_MCP_CLOUD_TYPE` are read from it. Every other variable listed above must be set in your shell
-> or MCP client config - `READ_ONLY`, `ENABLED_TOOLS` and `ENABLED_TOOLS_FILE` included, so a `.env`
+> or MCP client config - `READ_ONLY`, `MS365_MCP_NO_DELETE`, `ENABLED_TOOLS`, `ENABLED_TOOLS_FILE` and `EXCLUDE_TOOLS_FILE` included, so a `.env`
 > cannot restrict the tools either. Any of them found in a `.env` is ignored with a warning on stderr.
 
 #### 3. Bring Your Own Token (BYOT)
@@ -618,7 +639,7 @@ npx @softeria/ms-365-mcp-server --app-mode --read-only
   Teams reads, presence, places and subscriptions. `/me` tools, Excel, OneNote and sending Teams chat or channel
   messages are not available, because Graph does not support them with application permissions.
 - `--list-permissions --app-mode` lists the application permissions the offered tools use. `--allowed-scopes`,
-  `--enabled-tools`, `--preset` and `--read-only` narrow the surface as usual.
+  `--enabled-tools`, `--preset`, `--read-only` and `--no-delete` narrow the surface as usual.
 - `--verify-login --app-mode` gets a token and shows the app id, tenant and granted roles (Exchange RBAC
   grants do not show up there).
 - The `mail`, `calendar` and `outlook` presets are built from `/me` tools and leave little in app mode; the
@@ -776,9 +797,10 @@ Bounded collection reads with `fetchAllPages: true` retain an outstanding `@odat
 when a page/item cap stops the merge; `_meta.result_has_more` then remains true. Exhausted
 collections have neither a next link nor more results. Where a tool advertises `skiptoken`,
 pass back the returned link containing `$skip` or `$skiptoken` and retain the original
-query/selection to continue without restarting. That parameter cannot replay drive/sites
-delta links carrying `token=`; those links are still returned, but manual resume through
-`skiptoken` is unsupported. The item cap is page-granular, not a byte or token budget.
+query/selection to continue without restarting. Delta tools take `@odata.deltaLink` back in
+their own `token` parameter, to return only what changed since. Drive/sites delta links
+carrying `token=` go there too, not in `skiptoken`. The item cap is page-granular, not a byte
+or token budget.
 
 ### Hybrid discovery with direct tools
 
@@ -798,7 +820,7 @@ unknown names fail startup, including in HTTP mode. Duplicate names are register
 
 Direct tools use the same schemas, annotations and execution handlers as normal
 mode. They also remain searchable and executable through discovery. Existing
-`--preset`, `--enabled-tools`, `--allowed-scopes`, `--read-only`, organization-mode
+`--preset`, `--enabled-tools`, `--allowed-scopes`, `--read-only`, `--no-delete`, organization-mode
 and transport restrictions apply first: an eager selection cannot enable a
 filtered-out tool or add permissions. Recognized but unavailable tools are
 omitted with a diagnostic logged once per server instance. HTTP excludes
@@ -846,7 +868,8 @@ that read it, give it to the model as well.
 - It has no effect with `--toon`, since the views read JSON results.
 - With `--discovery`, only tools published directly with `--eager-tools` show a view. To
   review and send a saved draft, also publish its read, attachment list and Send tools, e.g.
-  `--discovery --eager-tools create-draft-email,get-mail-message,list-mail-attachments,send-draft-message`.
+  `--discovery --eager-tools create-draft-email,get-mail-message,list-mail-attachments,send-draft-message`
+  (add `list-mail-folder-messages` so reopened views can confirm sent messages in Sent Items).
 
 ## CLI Options
 
@@ -856,7 +879,7 @@ The following options can be used when running ms-365-mcp-server directly from t
 --login           Login using device code flow
 --logout          Log out and clear saved credentials
 --verify-login    Verify login without starting the server
---list-permissions List required Graph API permissions and exit (respects --org-mode, --preset, --enabled-tools, --enabled-tools-file, --allowed-scopes)
+--list-permissions List required Graph API permissions and exit (respects --org-mode, --preset, --enabled-tools, --enabled-tools-file, --exclude-tools-file, --allowed-scopes)
 --org-mode        Enable organization/work mode from start (includes Teams, SharePoint, etc.)
 --work-mode       Alias for --org-mode
 --force-work-scopes Backwards compatibility alias for --org-mode (deprecated)
@@ -874,6 +897,7 @@ When running as an MCP server, the following options can be used:
 ```
 -v                Enable verbose logging
 --read-only       Start server in read-only mode, disabling write operations
+--no-delete       Hide every Graph tool whose method is HTTP DELETE, plus graph-batch
 --http [port]     Use Streamable HTTP transport instead of stdio (optionally specify port, default: 3000)
                   Starts Express.js server with MCP endpoint at /mcp. Bound to a loopback host
                   (e.g. --http 127.0.0.1:3000 or --http [::1]:3000) with no --public-url, it
@@ -912,6 +936,9 @@ When running as an MCP server, the following options can be used:
                   blank lines and whole-line # comments ignored). Overrides --enabled-tools;
                   overridden by --preset. ENABLED_TOOLS_FILE provides the file path through the
                   environment and overrides --preset as well as the CLI filters.
+--exclude-tools-file <path> Exclude tools matching regexes in a file, after inclusion filters and presets.
+                  Blank lines and whole-line # comments ignored. Each regex must match a known tool.
+                  Equivalent env var: EXCLUDE_TOOLS_FILE
 --preset <names>  Use preset tool categories (comma-separated). See "Tool Presets" section above
 --list-presets    List all available presets and exit
 --toon            (experimental) Enable TOON output format for 30-60% token reduction
@@ -932,13 +959,26 @@ When running as an MCP server, the following options can be used:
 
 The account tools (`login`, `logout`, `verify-login`, `list-accounts`, `select-account`, `remove-account`) follow the same filters: `--enabled-tools` applies to them, every `--preset` includes them, and `--read-only` or `MS365_MCP_OAUTH_TOKEN` keeps only `verify-login` and `list-accounts`.
 
+`--no-delete` hides every Graph tool whose method is HTTP DELETE, and `graph-batch`, since a batch can carry DELETE requests. It is not a guarantee against data loss. Other writes stay, so an agent can still move mail into a "to delete" folder, and some of them still remove data, for example:
+
+- `create-mail-rule` and `update-mail-rule` can make a rule that permanently deletes incoming mail
+- `move-mail-message` and `move-shared-mailbox-message` take any well-known folder as the destination, Recoverable Items (`recoverableitemsdeletions`) included
+- `delete-mail-message` moves mail to Deleted Items
+- `delete-chat-message`, `delete-channel-message` and `delete-channel-message-reply` are soft deletes that can be undone
+- `delete-excel-range`, `clear-excel-range` and `cancel-calendar-event` can remove data with a POST
+- `upload-file-content` and the `update-*` tools can overwrite content
+
+Like every filter here, it only narrows the tools. It drops scopes only the hidden tools need, such as `Channel.Delete.All`, but most write scopes, such as `Mail.ReadWrite`, also allow deleting, so the login itself can still delete. It combines with the other filters and with `--discovery`.
+
 `--read-only` leaves out `download-bytes-to-file` (stdio, or HTTP with `--http-local-file-tools`): it only reads from Microsoft 365, but it writes to the server's disk, so this fork keeps it out of the read-only surface. It tells clients that it writes files (`readOnlyHint: false`), so they can ask before running it.
 
 Environment variables:
 
 - `READ_ONLY=true|1`: Alternative to --read-only flag
+- `MS365_MCP_NO_DELETE=true|1`: Alternative to --no-delete flag
 - `ENABLED_TOOLS`: Filter tools using a regex pattern (alternative to --enabled-tools flag)
 - `ENABLED_TOOLS_FILE`: Path to a file with one regex per line (alternative to --enabled-tools-file). A file with no active pattern is rejected at startup. Blank lines and whole-line `#` comments are dropped, then lines are joined with `|` (same as `ENABLED_TOOLS=line1|line2|…`). Layering (later wins): `--enabled-tools` → `--enabled-tools-file` → `--preset` → `ENABLED_TOOLS` → `ENABLED_TOOLS_FILE`
+- `EXCLUDE_TOOLS_FILE`: Path to a file with one exclusion regex per line (when non-empty, overrides --exclude-tools-file). Exclusions apply after all inclusion filtering.
 - `MS365_MCP_ORG_MODE=true|1`: Enable organization/work mode (alternative to --org-mode flag)
 - `MS365_MCP_FORCE_WORK_SCOPES=true|1`: Backwards compatibility for MS365_MCP_ORG_MODE
 - `MS365_MCP_APP_MODE=true|1`: Enable app mode (alternative to --app-mode flag)
@@ -1000,7 +1040,8 @@ The rule is: remove obvious junk, never cut or rewrite the message; anything
 ambiguous is kept. It removes runs of invisible padding characters, image
 placeholders (a bracketed address of an image file), and quoted reply history
 from its header down (a dated `On … wrote:`, also `>`-quoted, an Outlook
-`From:/Sent:` block, `-----Original Message-----`). Forwards keep the forwarded
+`From:/Sent:` block, a block with all of `From:/Date:/To:/Subject:`,
+`-----Original Message-----`). Forwards keep the forwarded
 content: a subject starting `FW:` / `Fwd:` or a localised prefix (`VS:`, `WG:`,
 `TR:`, `RV:`, `I:`, `ENC:`, …, also after tags such as `[EXTERNAL]`), or history
 directly under a `Forwarded message` / `Begin forwarded message:` marker. Links are kept:

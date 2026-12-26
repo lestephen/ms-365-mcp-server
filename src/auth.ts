@@ -3,6 +3,7 @@ import { AuthError, PublicClientApplication } from '@azure/msal-node';
 import logger from './logger.js';
 import { UTILITY_SCOPE_METADATA } from './lib/utility-scope-metadata.js';
 import { describeText } from './lib/log-safe.js';
+import { isOperationAllowed, type ToolAccess } from './lib/destructive-ops.js';
 import { ACCOUNT_ALLOWED_SCOPES_SOURCE, ANY_OTHER_ACCOUNT } from './lib/account-allowed-scopes.js';
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
@@ -290,6 +291,7 @@ interface AllowedScopeOptions {
   appMode?: boolean;
   enabledTools?: string;
   readOnly?: boolean;
+  noDelete?: boolean;
   allowedScopes?: string;
   extraScopes?: string;
   blockedTools?: string;
@@ -506,6 +508,7 @@ function buildScopesFromEndpoints(
   includeWorkAccountScopes: boolean = false,
   enabledToolsPattern?: string,
   readOnly: boolean = false,
+  noDelete: boolean = false,
   blockedToolsPattern?: string,
   includeAlternativeGroups: boolean = false
 ): string[] {
@@ -526,11 +529,8 @@ function buildScopesFromEndpoints(
   }
 
   endpoints.default.forEach((endpoint) => {
-    // Skip write operations in read-only mode
-    if (readOnly && endpoint.method.toUpperCase() !== 'GET') {
-      if (!(endpoint.method.toUpperCase() === 'POST' && endpoint.readOnly)) {
-        return;
-      }
+    if (!isOperationAllowed(endpoint.method, endpoint, { readOnly, noDelete })) {
+      return;
     }
 
     // A blocked tool is unreachable, so requesting its scopes would grant the token a
@@ -619,12 +619,10 @@ function endpointMatchesNormalToolSurface(
   endpoint: EndpointConfig,
   includeWorkAccountScopes: boolean | ScopeMode,
   enabledToolsRegex?: RegExp,
-  readOnly: boolean = false
+  access: ToolAccess = {}
 ): boolean {
-  if (readOnly && endpoint.method.toUpperCase() !== 'GET') {
-    if (!(endpoint.method.toUpperCase() === 'POST' && endpoint.readOnly)) {
-      return false;
-    }
+  if (!isOperationAllowed(endpoint.method, endpoint, access)) {
+    return false;
   }
 
   if (enabledToolsRegex && !enabledToolsRegex.test(endpoint.toolName)) {
@@ -661,14 +659,7 @@ function buildAllowedScopeDiagnostics(options: AllowedScopeOptions = {}): ScopeD
     // Same reasoning as buildScopesFromEndpoints: a blocked tool must not pull its
     // scopes onto the token.
     if (blockedToolsRegex && blockedToolsRegex.test(endpoint.toolName)) continue;
-    if (
-      !endpointMatchesNormalToolSurface(
-        endpoint,
-        mode,
-        enabledToolsRegex,
-        Boolean(options.readOnly)
-      )
-    ) {
+    if (!endpointMatchesNormalToolSurface(endpoint, mode, enabledToolsRegex, options)) {
       continue;
     }
 
@@ -851,7 +842,7 @@ function blockedToolScopes(options: AllowedScopeOptions): Set<string> {
 
   // Both sides derive from the WIDEST possible surface: the blocklist must be the only
   // difference, or an unrelated restriction cancels it out. That has now bitten once per
-  // flag, so all three are pinned here rather than forwarded from options.
+  // flag, so all of them are pinned here rather than forwarded from options.
   //
   // org mode was the third. buildScopesFromEndpoints skips endpoints declaring only
   // workScopes when it is off, so those scopes appeared on neither side and cancelled: a
@@ -861,6 +852,7 @@ function blockedToolScopes(options: AllowedScopeOptions): Set<string> {
   const ORG_MODE_ON = true;
   const FULL_CATALOGUE = undefined;
   const READ_ONLY_OFF = false;
+  const NO_DELETE_OFF = false;
 
   const permitted = new Set(
     collapseScopeHierarchy(
@@ -868,6 +860,7 @@ function blockedToolScopes(options: AllowedScopeOptions): Set<string> {
         ORG_MODE_ON,
         FULL_CATALOGUE,
         READ_ONLY_OFF,
+        NO_DELETE_OFF,
         options.blockedTools,
         true
       )
@@ -876,7 +869,14 @@ function blockedToolScopes(options: AllowedScopeOptions): Set<string> {
 
   return new Set(
     collapseScopeHierarchy(
-      buildScopesFromEndpoints(ORG_MODE_ON, FULL_CATALOGUE, READ_ONLY_OFF, undefined, true)
+      buildScopesFromEndpoints(
+        ORG_MODE_ON,
+        FULL_CATALOGUE,
+        READ_ONLY_OFF,
+        NO_DELETE_OFF,
+        undefined,
+        true
+      )
     )
       .map(canonicalScope)
       .filter((scope) => !permitted.has(scope))
@@ -897,7 +897,7 @@ function filterBlockedToolScopes(options: AllowedScopeOptions, requested: string
   // canonical suffix rules, but restricting it to the selected login group would make
   // the security result depend on which allowed-scopes alternative happened to win.
   const catalogueSpelling = new Map<string, string>(
-    buildScopesFromEndpoints(true, undefined, false, undefined, true).map((scope) => [
+    buildScopesFromEndpoints(true, undefined, false, false, undefined, true).map((scope) => [
       canonicalScope(scope),
       scope,
     ])
@@ -972,6 +972,7 @@ function resolveAuthorizeScopes(
           options.orgMode,
           options.enabledTools,
           options.readOnly,
+          options.noDelete,
           options.blockedTools
         ),
         ...(parseAllowedScopes(options.extraScopes) ?? []),
