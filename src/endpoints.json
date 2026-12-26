@@ -3349,7 +3349,7 @@
     "toolName": "create-calendar-event-attachment-upload-session",
     "presets": ["calendar", "outlook", "personal"],
     "scopes": ["Calendars.ReadWrite"],
-    "llmTip": "For attachments 3MB to 150MB; under 3MB use add-calendar-event-attachment. Body: { AttachmentItem: { attachmentType: 'file', name: 'report.pdf', size: 5000000 } }. Returns a pre-authenticated uploadUrl; the caller PUTs the bytes there itself in ranges up to 4MB."
+    "llmTip": "For attachments 3MB to 150MB. For a smaller file use get-upload-url; add-calendar-event-attachment refuses inline file bytes on this server. Body: { AttachmentItem: { attachmentType: 'file', name: 'report.pdf', size: 5000000 } }. Returns a pre-authenticated uploadUrl; the caller PUTs the bytes there itself in ranges up to 4MB."
   },
   {
     "pathPattern": "/me/events/delta()",
