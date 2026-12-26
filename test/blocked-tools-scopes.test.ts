@@ -162,6 +162,20 @@ describe('authorize-route scopes cannot exceed what the tool surface permits', (
     expect(scopes).not.toContain('Mail.Send');
   });
 
+  it('still refuses a blocked scope when --no-delete hides the same tool', () => {
+    // --no-delete also removes delete-team-channel. If the blocked-scope difference
+    // inherited that flag, the scope would be missing from both sides, cancel out, and
+    // be granted to a client that asks for it.
+    const scopes = resolveAuthorizeScopes(
+      { orgMode: true, noDelete: true, blockedTools: '^delete-team-channel$' },
+      'Channel.Delete.All Calendars.Read'
+    );
+
+    expect(OWNERS_OF('Channel.Delete.All')).toEqual(['delete-team-channel']);
+    expect(scopes).not.toContain('Channel.Delete.All');
+    expect(scopes).toContain('Calendars.Read');
+  });
+
   it('falls back to the derived scopes when the client requests none', () => {
     const derived = buildScopesFromEndpoints(true, undefined, false, false, BLOCKED);
 
