@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import logger from '../logger.js';
 import { describeText, summarizeError } from './log-safe.js';
+import type { RequestContext } from '../request-context.js';
 import { getCloudEndpoints, type CloudType } from '../cloud-config.js';
 
 /**
@@ -222,14 +223,21 @@ export function toOAuthErrorResponse(error: unknown): {
 // platform, so we can't tell them apart from the redirect_uri alone — send the
 // secret, and let Entra tell us when this particular exchange didn't want one.
 const PUBLIC_CLIENT_SECRET_REJECTED = 700025;
+// Entra also answers this with AADSTS90023 (issue #921). That is its generic
+// "request isn't valid" code, so it only counts together with this message.
+const INVALID_REQUEST = 90023;
+const PUBLIC_CLIENT_SENT_SECRET = "Public clients can't send a client secret";
 
 function isPublicClientRejection(body: UpstreamOAuthErrorBody | null): boolean {
   // parseUpstreamOAuthError only guarantees `error` is a string, so error_codes
   // is whatever the upstream sent. Anything but an array of numbers isn't Entra
   // answering us, and must not turn into a TypeError that costs the caller the
   // OAuth passthrough and hands it a bare 500 instead.
+  if (!Array.isArray(body?.error_codes)) return false;
   return (
-    Array.isArray(body?.error_codes) && body.error_codes.includes(PUBLIC_CLIENT_SECRET_REJECTED)
+    body.error_codes.includes(PUBLIC_CLIENT_SECRET_REJECTED) ||
+    (body.error_codes.includes(INVALID_REQUEST) &&
+      String(body.error_description).includes(PUBLIC_CLIENT_SENT_SECRET))
   );
 }
 
@@ -275,9 +283,9 @@ async function requestToken<T>(
 
   if (!result.ok && isPublicClientRejection(result.parsed)) {
     // Carry the first attempt's correlation_id: if the retry then fails for an
-    // unrelated reason, this is the only record that a 700025 came before it.
+    // unrelated reason, this is the only record of the rejection before it.
     logger.info(
-      'Upstream rejected client_secret as a public client (AADSTS700025) — retrying without it',
+      'Upstream rejected client_secret as a public client (AADSTS700025 or AADSTS90023) — retrying without it',
       {
         status: result.status,
         error_codes: result.parsed?.error_codes,
@@ -452,6 +460,28 @@ export function credentialCheckMessage(c: ClientCredentialCheck, tenantId: strin
     default:
       return `Startup self-test inconclusive: ${c.detail ?? 'unexpected answer'}; the credentials were not judged.`;
   }
+}
+
+export function challengeRejectedToken(
+  req: Request,
+  res: Response,
+  context: RequestContext,
+  publicUrl?: string | null
+): void {
+  const writeHead = res.writeHead.bind(res) as (status: number, ...rest: unknown[]) => Response;
+  res.writeHead = ((status: number, ...rest: unknown[]) => {
+    if (!context.tokenRejected || context.graphAccepted) return writeHead(status, ...rest);
+    res.setHeader(
+      'WWW-Authenticate',
+      buildWwwAuthenticate(
+        req,
+        'invalid_token',
+        'The access token was rejected by Microsoft Graph',
+        publicUrl
+      )
+    );
+    return writeHead(401, ...rest);
+  }) as Response['writeHead'];
 }
 
 /**

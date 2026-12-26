@@ -138,6 +138,7 @@
       "tools": {
         "get": "get-shared-mailbox-message",
         "attachments": "list-shared-mailbox-attachments",
+        "sent": "list-shared-mailbox-folder-messages",
         "send": "send-shared-mailbox-draft"
       }
     }
@@ -199,7 +200,7 @@
     "extraQueryParams": {
       "$select": { "type": "string", "description": "Comma-separated fields to return." }
     },
-    "defaultSelect": "id,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey",
+    "defaultSelect": "id,internetMessageId,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey",
     "workScopes": ["Mail.ReadWrite.Shared"],
     "appScopes": ["Mail.ReadWrite"],
     "llmTip": "Use body.Comment for HTML replies with the original message quoted inline. For example, set body to {\"Comment\":\"<p>Thanks for the update.</p>\"}. Creates an unsent reply draft in the shared mailbox and preserves thread metadata (conversationId, In-Reply-To, References). Set 'user-id' to the shared mailbox email address (e.g. support@contoso.com). Use send-shared-mailbox-draft to send it. Message.body replaces the whole draft body, dropping the quoted history. Specifying both Comment and Message.body returns 400.",
@@ -208,6 +209,7 @@
       "tools": {
         "get": "get-shared-mailbox-message",
         "attachments": "list-shared-mailbox-attachments",
+        "sent": "list-shared-mailbox-folder-messages",
         "send": "send-shared-mailbox-draft"
       }
     }
@@ -220,7 +222,7 @@
     "extraQueryParams": {
       "$select": { "type": "string", "description": "Comma-separated fields to return." }
     },
-    "defaultSelect": "id,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey",
+    "defaultSelect": "id,internetMessageId,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey",
     "workScopes": ["Mail.ReadWrite.Shared"],
     "appScopes": ["Mail.ReadWrite"],
     "llmTip": "Use body.Comment for HTML replies with the original message quoted inline. For example, set body to {\"Comment\":\"<p>Thanks for the update.</p>\"}. Creates an unsent reply-all draft in the shared mailbox and preserves thread metadata (conversationId, In-Reply-To, References). Set 'user-id' to the shared mailbox email address. Use send-shared-mailbox-draft to send it. Message.body replaces the whole draft body, dropping the quoted history. Specifying both Comment and Message.body returns 400.",
@@ -229,6 +231,7 @@
       "tools": {
         "get": "get-shared-mailbox-message",
         "attachments": "list-shared-mailbox-attachments",
+        "sent": "list-shared-mailbox-folder-messages",
         "send": "send-shared-mailbox-draft"
       }
     }
@@ -241,7 +244,7 @@
     "extraQueryParams": {
       "$select": { "type": "string", "description": "Comma-separated fields to return." }
     },
-    "defaultSelect": "id,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey",
+    "defaultSelect": "id,internetMessageId,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey",
     "workScopes": ["Mail.ReadWrite.Shared"],
     "appScopes": ["Mail.ReadWrite"],
     "llmTip": "Create a forward draft in a shared mailbox without sending. The 'user-id' is the shared mailbox email address. Does not send — use send-shared-mailbox-draft to send afterwards. Useful when the user wants to review before the forward goes out.",
@@ -250,6 +253,7 @@
       "tools": {
         "get": "get-shared-mailbox-message",
         "attachments": "list-shared-mailbox-attachments",
+        "sent": "list-shared-mailbox-folder-messages",
         "send": "send-shared-mailbox-draft"
       }
     }
@@ -318,7 +322,39 @@
     "presets": ["work"],
     "workScopes": ["Mail.ReadWrite.Shared"],
     "appScopes": ["Mail.ReadWrite"],
-    "llmTip": "Body requires @odata.type: {\"@odata.type\": \"#microsoft.graph.fileAttachment\", \"name\": \"file.pdf\", \"contentBytes\": \"<base64>\"}. Graph has no working path for 3MB and above here: upload sessions return 403 in a shared or delegated mailbox."
+    "inferAttachmentODataType": true,
+    "requestBodySchema": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "@odata.type": {
+          "type": "string",
+          "description": "Attachment OData type: '#microsoft.graph.itemAttachment' (default when omitted with item) or '#microsoft.graph.referenceAttachment' (default when omitted with sourceUrl)."
+        },
+        "name": {
+          "type": "string",
+          "description": "Attachment display name."
+        },
+        "contentType": {
+          "type": "string",
+          "description": "MIME type, e.g. 'application/pdf' or 'image/png'."
+        },
+        "isInline": {
+          "type": "boolean",
+          "description": "True if referenced inline via cid:<contentId> in HTML."
+        },
+        "contentId": {
+          "type": "string",
+          "description": "Content-ID for inline attachments referenced as src='cid:<contentId>'."
+        },
+        "size": {
+          "type": "integer",
+          "description": "Length of the attachment in bytes."
+        }
+      },
+      "additionalProperties": true
+    },
+    "llmTip": "This server refuses a fileAttachment here at any size, because inline contentBytes puts the file in the transcript. To attach a file, use get-upload-url (PUT the bytes from disk to the returned URL) with target /users/{user-id}/messages/{message-id}/attachments. Still usable for a referenceAttachment or itemAttachment, which carry no contentBytes; body requires @odata.type, e.g. {\"@odata.type\": \"#microsoft.graph.referenceAttachment\", ...}."
   },
   {
     "pathPattern": "/users/{user-id}/messages/{message-id}/attachments/{attachment-id}",
@@ -353,6 +389,7 @@
       "tools": {
         "get": "get-mail-message",
         "attachments": "list-mail-attachments",
+        "sent": "list-mail-folder-messages",
         "send": "send-draft-message"
       }
     }
@@ -399,6 +436,38 @@
     "toolName": "add-mail-attachment",
     "presets": ["mail", "outlook", "personal"],
     "scopes": ["Mail.ReadWrite"],
+    "inferAttachmentODataType": true,
+    "requestBodySchema": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "@odata.type": {
+          "type": "string",
+          "description": "Attachment OData type: '#microsoft.graph.itemAttachment' (default when omitted with item) or '#microsoft.graph.referenceAttachment' (default when omitted with sourceUrl)."
+        },
+        "name": {
+          "type": "string",
+          "description": "Attachment display name."
+        },
+        "contentType": {
+          "type": "string",
+          "description": "MIME type, e.g. 'application/pdf' or 'image/png'."
+        },
+        "isInline": {
+          "type": "boolean",
+          "description": "True if referenced inline via cid:<contentId> in HTML."
+        },
+        "contentId": {
+          "type": "string",
+          "description": "Content-ID for inline attachments referenced as src='cid:<contentId>'."
+        },
+        "size": {
+          "type": "integer",
+          "description": "Length of the attachment in bytes."
+        }
+      },
+      "additionalProperties": true
+    },
     "llmTip": "This server refuses a fileAttachment here at any size, because inline contentBytes puts the file in the transcript. To attach a file, use get-upload-url (PUT the bytes from disk to the returned URL) or create-mail-attachment-upload-session. Still usable for a referenceAttachment or itemAttachment, which carry no contentBytes; body requires @odata.type, e.g. {\"@odata.type\": \"#microsoft.graph.referenceAttachment\", ...}."
   },
   {
@@ -457,7 +526,7 @@
     "extraQueryParams": {
       "$select": { "type": "string", "description": "Comma-separated fields to return." }
     },
-    "defaultSelect": "id,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey",
+    "defaultSelect": "id,internetMessageId,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey",
     "scopes": ["Mail.ReadWrite"],
     "llmTip": "Create a forward draft (does not send). Useful when user wants to review before sending.",
     "mcpApp": {
@@ -465,6 +534,7 @@
       "tools": {
         "get": "get-mail-message",
         "attachments": "list-mail-attachments",
+        "sent": "list-mail-folder-messages",
         "send": "send-draft-message"
       }
     }
@@ -477,7 +547,7 @@
     "extraQueryParams": {
       "$select": { "type": "string", "description": "Comma-separated fields to return." }
     },
-    "defaultSelect": "id,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey",
+    "defaultSelect": "id,internetMessageId,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey",
     "scopes": ["Mail.ReadWrite"],
     "llmTip": "Use body.Comment for HTML replies with the original message quoted inline. For example, set body to {\"Comment\":\"<p>Thanks for the update.</p>\"}. Message.body replaces the whole draft body, dropping the quoted history. Specifying both Comment and Message.body returns 400. Signatures are added by the Outlook client only, not via Graph.",
     "mcpApp": {
@@ -485,6 +555,7 @@
       "tools": {
         "get": "get-mail-message",
         "attachments": "list-mail-attachments",
+        "sent": "list-mail-folder-messages",
         "send": "send-draft-message"
       }
     }
@@ -497,7 +568,7 @@
     "extraQueryParams": {
       "$select": { "type": "string", "description": "Comma-separated fields to return." }
     },
-    "defaultSelect": "id,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey",
+    "defaultSelect": "id,internetMessageId,webLink,subject,from,toRecipients,ccRecipients,bccRecipients,replyTo,bodyPreview,isDraft,changeKey",
     "scopes": ["Mail.ReadWrite"],
     "llmTip": "Use body.Comment for HTML replies with the original message quoted inline. For example, set body to {\"Comment\":\"<p>Thanks for the update.</p>\"}. Message.body replaces the whole draft body, dropping the quoted history. Specifying both Comment and Message.body returns 400. Signatures are added by the Outlook client only, not via Graph.",
     "mcpApp": {
@@ -505,6 +576,7 @@
       "tools": {
         "get": "get-mail-message",
         "attachments": "list-mail-attachments",
+        "sent": "list-mail-folder-messages",
         "send": "send-draft-message"
       }
     }
@@ -1604,7 +1676,7 @@
     "presets": ["personal", "tasks"],
     "scopes": ["Tasks.ReadWrite"],
     "queryParams": ["select", "skiptoken"],
-    "deltaToken": true
+    "deltaToken": "$deltatoken"
   },
   {
     "pathPattern": "/me/todo/lists/{todoTaskList-id}/tasks",
@@ -2109,6 +2181,22 @@
     "llmTip": "To @mention someone, put <at user-id=\"<aad-user-id>\">Display Name</at> in the html content; the server numbers the tag and builds the mentions array. Use the userId field (not id) from list-team-members or list-chat-members. Use contentType html in the body."
   },
   {
+    "pathPattern": "/me/chats/{chat-id}/messages/{chatMessage-id}/softDelete",
+    "method": "post",
+    "toolName": "delete-chat-message",
+    "presets": ["teams", "work"],
+    "workScopes": ["Chat.ReadWrite"],
+    "llmTip": "Soft-deletes a Teams chat message. Reversible: undo-delete-chat-message restores it."
+  },
+  {
+    "pathPattern": "/me/chats/{chat-id}/messages/{chatMessage-id}/undoSoftDelete",
+    "method": "post",
+    "toolName": "undo-delete-chat-message",
+    "presets": ["teams", "work"],
+    "workScopes": ["Chat.ReadWrite"],
+    "llmTip": "Restores a Teams chat message that was soft-deleted with delete-chat-message."
+  },
+  {
     "pathPattern": "/chats/{chat-id}/messages/{chatMessage-id}/hostedContents",
     "method": "get",
     "toolName": "list-chat-message-hosted-contents",
@@ -2308,6 +2396,38 @@
     "workScopes": ["ChannelMessage.ReadWrite"],
     "mentionShorthand": true,
     "llmTip": "To @mention someone, put <at user-id=\"<aad-user-id>\">Display Name</at> in the html content; the server numbers the tag and builds the mentions array. Use the userId field (not id) from list-team-members or list-chat-members. Use contentType html in the body."
+  },
+  {
+    "pathPattern": "/teams/{team-id}/channels/{channel-id}/messages/{chatMessage-id}/softDelete",
+    "method": "post",
+    "toolName": "delete-channel-message",
+    "presets": ["teams", "work"],
+    "workScopes": ["ChannelMessage.ReadWrite"],
+    "llmTip": "Soft-deletes a Teams channel message. Reversible: undo-delete-channel-message restores it."
+  },
+  {
+    "pathPattern": "/teams/{team-id}/channels/{channel-id}/messages/{chatMessage-id}/undoSoftDelete",
+    "method": "post",
+    "toolName": "undo-delete-channel-message",
+    "presets": ["teams", "work"],
+    "workScopes": ["ChannelMessage.ReadWrite"],
+    "llmTip": "Restores a Teams channel message that was soft-deleted with delete-channel-message."
+  },
+  {
+    "pathPattern": "/teams/{team-id}/channels/{channel-id}/messages/{chatMessage-id}/replies/{chatMessage-id1}/softDelete",
+    "method": "post",
+    "toolName": "delete-channel-message-reply",
+    "presets": ["teams", "work"],
+    "workScopes": ["ChannelMessage.ReadWrite"],
+    "llmTip": "Soft-deletes a reply to a Teams channel message. Reversible: undo-delete-channel-message-reply restores it. chatMessageId is the parent message, chatMessageId1 the reply."
+  },
+  {
+    "pathPattern": "/teams/{team-id}/channels/{channel-id}/messages/{chatMessage-id}/replies/{chatMessage-id1}/undoSoftDelete",
+    "method": "post",
+    "toolName": "undo-delete-channel-message-reply",
+    "presets": ["teams", "work"],
+    "workScopes": ["ChannelMessage.ReadWrite"],
+    "llmTip": "Restores a reply to a Teams channel message that was soft-deleted with delete-channel-message-reply. chatMessageId is the parent message, chatMessageId1 the reply."
   },
   {
     "pathPattern": "/teams/{team-id}/members",
@@ -3189,7 +3309,39 @@
     "toolName": "add-calendar-event-attachment",
     "presets": ["calendar", "outlook", "personal"],
     "scopes": ["Calendars.ReadWrite"],
-    "llmTip": "Under 3MB only. Body requires @odata.type: {\"@odata.type\": \"#microsoft.graph.fileAttachment\", \"name\": \"file.pdf\", \"contentBytes\": \"<base64>\"}. At 3MB and above use create-calendar-event-attachment-upload-session."
+    "inferAttachmentODataType": true,
+    "requestBodySchema": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "@odata.type": {
+          "type": "string",
+          "description": "Attachment OData type: '#microsoft.graph.itemAttachment' (default when omitted with item) or '#microsoft.graph.referenceAttachment' (default when omitted with sourceUrl)."
+        },
+        "name": {
+          "type": "string",
+          "description": "Attachment display name."
+        },
+        "contentType": {
+          "type": "string",
+          "description": "MIME type, e.g. 'application/pdf' or 'image/png'."
+        },
+        "isInline": {
+          "type": "boolean",
+          "description": "True if referenced inline via cid:<contentId> in HTML."
+        },
+        "contentId": {
+          "type": "string",
+          "description": "Content-ID for inline attachments referenced as src='cid:<contentId>'."
+        },
+        "size": {
+          "type": "integer",
+          "description": "Length of the attachment in bytes."
+        }
+      },
+      "additionalProperties": true
+    },
+    "llmTip": "This server refuses a fileAttachment here at any size, because inline contentBytes puts the file in the transcript. To attach a file, use get-upload-url (PUT the bytes from disk to the returned URL) or create-calendar-event-attachment-upload-session. Still usable for a referenceAttachment or itemAttachment, which carry no contentBytes; body requires @odata.type, e.g. {\"@odata.type\": \"#microsoft.graph.referenceAttachment\", ...}."
   },
   {
     "pathPattern": "/me/events/{event-id}/attachments/createUploadSession",
@@ -3197,16 +3349,17 @@
     "toolName": "create-calendar-event-attachment-upload-session",
     "presets": ["calendar", "outlook", "personal"],
     "scopes": ["Calendars.ReadWrite"],
-    "llmTip": "For attachments 3MB to 150MB; under 3MB use add-calendar-event-attachment. Body: { AttachmentItem: { attachmentType: 'file', name: 'report.pdf', size: 5000000 } }. Returns a pre-authenticated uploadUrl; the caller PUTs the bytes there itself in ranges up to 4MB."
+    "llmTip": "For attachments 3MB to 150MB. For a smaller file use get-upload-url; add-calendar-event-attachment refuses inline file bytes on this server. Body: { AttachmentItem: { attachmentType: 'file', name: 'report.pdf', size: 5000000 } }. Returns a pre-authenticated uploadUrl; the caller PUTs the bytes there itself in ranges up to 4MB."
   },
   {
     "pathPattern": "/me/events/delta()",
     "method": "get",
     "toolName": "list-calendar-events-delta",
-    "descriptionOverride": "Incremental sync of events in the signed-in user's mailbox, not a calendarView. startDateTime sets the earliest event start to include. Each event has only id, type, start and end; use get-calendar-event for the rest. For a time-bounded view with expanded recurring instances, use list-calendar-view-delta instead.",
+    "descriptionOverride": "Incremental sync of events in the signed-in user's mailbox, not a calendarView. startDateTime sets the earliest event start to include; a new sync without it returns every event. Each event has only id, type, start and end; use get-calendar-event for the rest. For a time-bounded view with expanded recurring instances, use list-calendar-view-delta instead.",
     "presets": ["calendar", "outlook", "personal"],
     "scopes": ["Calendars.Read"],
-    "queryParams": ["startDateTime", "skiptoken"]
+    "queryParams": ["startDateTime", "skiptoken"],
+    "deltaToken": "$deltatoken"
   },
   {
     "pathPattern": "/me/calendarView/delta()",
@@ -3216,7 +3369,8 @@
     "scopes": ["Calendars.Read"],
     "supportsTimezone": true,
     "queryParams": ["startDateTime", "endDateTime", "skiptoken"],
-    "llmTip": "Incremental sync of events within a time window. Required query params on first call: startDateTime, endDateTime (ISO 8601). Returns events in the window plus @odata.deltaLink; subsequent calls with that link return only changes. Expands recurring events to individual occurrences (unlike list-calendar-events-delta which returns the series master). Use this for calendar UIs showing a week/month view."
+    "deltaToken": "$deltatoken",
+    "llmTip": "Incremental sync of events between startDateTime and endDateTime (ISO 8601). A new sync needs both dates, resuming with token needs neither. Expands recurring events to individual occurrences (unlike list-calendar-events-delta which returns the series master). Use this for calendar UIs showing a week/month view."
   },
   {
     "pathPattern": "/groups",
@@ -3438,7 +3592,9 @@
     "toolName": "list-mail-folder-messages-delta",
     "presets": ["mail", "outlook", "personal"],
     "scopes": ["Mail.Read"],
-    "llmTip": "Incremental sync of messages within a mail folder. Graph only supports delta scoped to a folder — use mailFolder-id = 'inbox' for the well-known inbox, or another folder id from list-mail-folders. First call returns all messages plus @odata.deltaLink; subsequent calls with that link return only changes (created/updated/deleted). @odata.nextLink paginates within a single delta window. Deltas expire after ~30 days of inactivity — start over if the server returns 410. Prefer this over full re-list for polling."
+    "queryParams": ["changeType", "select", "filter", "orderby", "expand", "top", "skiptoken"],
+    "deltaToken": "$deltatoken",
+    "llmTip": "Incremental sync of one mail folder: mailFolderId 'inbox', or an id from list-mail-folders. The first sync returns every message, and only its last page has the @odata.deltaLink to pass as token next time. To follow only newer mail, set filter to receivedDateTime ge {time} on that first sync; later changes to older mail are then left out too. Deltas expire after ~30 days of inactivity: start over if the server returns 410. Prefer this over full re-list for polling."
   },
   {
     "pathPattern": "/me/outlook/masterCategories",
