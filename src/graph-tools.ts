@@ -1911,66 +1911,112 @@ type AttachmentProbe =
   | { probe: DownloadProbe; fields: Record<string, unknown> }
   | { refusal: CallToolResult };
 
+// Files that are messages in their own right, whose bytes rightly open with message headers.
+const MESSAGE_FILE_NAME = /\.(?:eml|mht|mhtml)$/i;
+const MESSAGE_CONTENT_TYPE = /^(?:message|multipart)\//i;
+
+/**
+ * Read the metadata of one attachment, or undefined when it did not resolve: Graph can answer
+ * 200 with something else, such as the parent message's MIME. An attached item (an email, event
+ * or contact) has a null contentType. The name is null for an item with no subject and can be
+ * for a file whose sender gave it none; only an absent name counts as unresolved.
+ */
+function readAttachmentMeta(
+  meta: Record<string, unknown> | null | undefined
+): { probe: DownloadProbe; fields: Record<string, unknown> } | undefined {
+  const { name, size, contentType } = meta ?? {};
+  const odataType = meta?.['@odata.type'];
+  const isItem =
+    odataType === '#microsoft.graph.itemAttachment' ||
+    (odataType === undefined && contentType === null);
+  if (typeof size !== 'number') return undefined;
+  if (typeof contentType !== 'string' && contentType !== null) return undefined;
+  if (typeof name !== 'string' && name !== null) return undefined;
+
+  const isMessage =
+    isItem ||
+    MESSAGE_FILE_NAME.test(name ?? '') ||
+    (contentType !== null && MESSAGE_CONTENT_TYPE.test(contentType));
+  return {
+    probe: {
+      ...(contentType !== null && { probedContentType: contentType }),
+      ...(name !== null && { probedName: name }),
+      rejectMessageMime: !isMessage,
+    },
+    fields: {
+      ...(name !== null && { name }),
+      size,
+      ...(contentType !== null && { contentType }),
+    },
+  };
+}
+
+function attachmentRefusal(reason: string, error?: unknown): { refusal: CallToolResult } {
+  return {
+    refusal: {
+      content: [
+        { type: 'text', text: JSON.stringify({ error: `No download URL was made: ${reason}` }) },
+      ],
+      isError: true,
+      ...(error instanceof GraphApiError && {
+        _meta: {
+          http_status: error.httpStatus,
+          ...(error.graphErrorCode ? { error_code: error.graphErrorCode } : {}),
+        },
+      }),
+    },
+  };
+}
+
+// Long enough for a passing Graph fault to clear, short enough for a batch of 20.
+const ATTACHMENT_PROBE_RETRY_MS = 500;
+
 /**
  * Graph answers an attachment's /$value with application/octet-stream, so read the real name
  * and type from the attachment resource for the redemption route to serve, and name, size and
- * type for the caller to check. When Graph says the attachment can't be read, refuse instead of
- * minting. Any other failure is swallowed: the mint carries on as it did without a probe.
+ * type for the caller to check. Refuse instead of minting when Graph says the attachment can't
+ * be read, or when its metadata does not resolve at a second try: the URL would then serve
+ * whatever Graph answers, which has been the whole parent message.
  */
 async function probeAttachment(
   target: string,
   graphClient: Pick<GraphClient, 'makeRequest'>,
   accessToken: string,
   // True when the ticket keeps this same token: the redemption sends it again, so a 401 now
-  // is a 401 then. A ticket that fetches a fresh token at redemption can still get through.
+  // is a 401 then. Trying again cannot help.
   ticketKeepsToken: boolean
 ): Promise<AttachmentProbe> {
   if (!MAIL_EVENT_ATTACHMENT_VALUE.test(target)) return { probe: {}, fields: {} };
-  try {
-    const meta = (await graphClient.makeRequest(
-      `${target.slice(0, -'/$value'.length)}?$select=name,contentType,size`,
-      { accessToken }
-    )) as { name?: unknown; contentType?: unknown; size?: unknown } | null;
-    return {
-      probe: {
-        ...(typeof meta?.contentType === 'string' && { probedContentType: meta.contentType }),
-        ...(typeof meta?.name === 'string' && { probedName: meta.name }),
-      },
-      fields: {
-        ...(typeof meta?.name === 'string' && { name: meta.name }),
-        ...(typeof meta?.size === 'number' && { size: meta.size }),
-        ...(typeof meta?.contentType === 'string' && { contentType: meta.contentType }),
-      },
-    };
-  } catch (error) {
-    if (
-      error instanceof GraphApiError &&
-      (UNFETCHABLE_ATTACHMENT_STATUSES.has(error.httpStatus) ||
-        (error.httpStatus === 401 && ticketKeepsToken))
-    ) {
-      const idHint = isWrongIdCode(error.graphErrorCode)
-        ? ' Check the ids in the target: copy them exactly as Graph returned them, including any trailing "=".'
-        : '';
-      return {
-        refusal: {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                error: `No download URL was made: ${error.message}${idHint}`,
-              }),
-            },
-          ],
-          isError: true,
-          _meta: {
-            http_status: error.httpStatus,
-            ...(error.graphErrorCode ? { error_code: error.graphErrorCode } : {}),
-          },
-        },
-      };
+  let failure: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, ATTACHMENT_PROBE_RETRY_MS));
+    failure = undefined;
+    try {
+      const meta = (await graphClient.makeRequest(
+        `${target.slice(0, -'/$value'.length)}?$select=name,contentType,size`,
+        { accessToken }
+      )) as Record<string, unknown> | null;
+      const resolved = readAttachmentMeta(meta);
+      if (resolved) return resolved;
+    } catch (error) {
+      if (
+        error instanceof GraphApiError &&
+        (UNFETCHABLE_ATTACHMENT_STATUSES.has(error.httpStatus) ||
+          (error.httpStatus === 401 && ticketKeepsToken))
+      ) {
+        const idHint = isWrongIdCode(error.graphErrorCode)
+          ? ' Check the ids in the target: copy them exactly as Graph returned them, including any trailing "=".'
+          : '';
+        return attachmentRefusal(`${error.message}${idHint}`, error);
+      }
+      failure = error;
     }
-    return { probe: {}, fields: {} };
   }
+  const cause = failure instanceof Error ? ` (${failure.message})` : '';
+  return attachmentRefusal(
+    `Microsoft Graph did not return this attachment's name, size and content type${cause}, so the URL might not serve this file. Call get-download-url again for this target.`,
+    failure
+  );
 }
 
 async function mintDownloadUrl(

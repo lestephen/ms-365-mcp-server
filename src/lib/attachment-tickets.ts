@@ -127,6 +127,8 @@ export type TicketIdentity =
 export type DownloadProbe = {
   readonly probedContentType?: string;
   readonly probedName?: string;
+  /** The attachment is a file and not itself a message, so message MIME is the wrong answer. */
+  readonly rejectMessageMime?: boolean;
 };
 
 /** What Graph does when the drive folder already has a file with the uploaded name. */

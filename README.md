@@ -1099,7 +1099,11 @@ scopes, so it cannot read a mail attachment. For a mail or calendar attachment a
 its message or event id (such as `/me/messages/{id}/attachments/{id}/$value`),
 `get-download-url` asks Graph about the attachment first. When Graph rejects the ids, finds no
 such attachment or denies access, it returns Graph's error instead of a URL; otherwise the URL
-comes with the attachment's `name`, `size` and `contentType`, when Graph reports them.
+comes with the attachment's `name`, `size` and `contentType`. An attached email has no
+`contentType`. If that metadata does not resolve at a second try, no URL is minted, because Graph
+can then answer the download with the whole parent message. The redemption route checks for that
+too: a file attachment that streams as a mail message gets a 502 instead of the wrong bytes.
+Attached emails and saved message files (`.eml`, `.mht`) are served as they are.
 
 The minted URL looks like:
 

@@ -111,7 +111,7 @@ describe('signed attachment download keeps the attachment content type and name'
 
   it('serves the attachment type and name when Graph answers application/octet-stream', async () => {
     const { headers, makeRequest } = await roundTrip(
-      { name: 'report.pdf', contentType: 'application/pdf' },
+      { name: 'report.pdf', contentType: 'application/pdf', size: 1 },
       GENERIC
     );
     expect(makeRequest).toHaveBeenCalledWith(META, { accessToken: 'SERVER_TOKEN' });
@@ -120,7 +120,11 @@ describe('signed attachment download keeps the attachment content type and name'
   });
 
   it('probes with the request token when identity comes from the request', async () => {
-    const makeRequest = vi.fn(async () => ({ name: 'a.pdf', contentType: 'application/pdf' }));
+    const makeRequest = vi.fn(async () => ({
+      name: 'a.pdf',
+      contentType: 'application/pdf',
+      size: 1,
+    }));
     await requestContext.run({ accessToken: 'CALLER_TOKEN' } as never, () =>
       tool.execute({ target: MAIL }, {
         graphClient: { makeRequest } as never,
@@ -134,7 +138,7 @@ describe('signed attachment download keeps the attachment content type and name'
 
   it("keeps Graph's own type and disposition when it sent them", async () => {
     const { headers } = await roundTrip(
-      { name: 'other.pdf', contentType: 'application/pdf' },
+      { name: 'other.pdf', contentType: 'application/pdf', size: 1 },
       { contentType: 'text/plain', contentDisposition: 'attachment; filename="graph.txt"' }
     );
     expect(headers['content-type']).toBe('text/plain');
@@ -143,7 +147,7 @@ describe('signed attachment download keeps the attachment content type and name'
 
   it('adds an RFC 5987 filename* for a name Node would refuse in a header', async () => {
     const { headers } = await roundTrip(
-      { name: 'отчёт.pdf', contentType: 'application/pdf' },
+      { name: 'отчёт.pdf', contentType: 'application/pdf', size: 1 },
       GENERIC
     );
     expect(headers['content-disposition']).toBe(
@@ -153,14 +157,17 @@ describe('signed attachment download keeps the attachment content type and name'
 
   it('strips quote-breaking characters from the plain filename', async () => {
     const { headers } = await roundTrip(
-      { name: 'a"b\\c.pdf', contentType: 'application/pdf' },
+      { name: 'a"b\\c.pdf', contentType: 'application/pdf', size: 1 },
       GENERIC
     );
     expect(headers['content-disposition']).toBe('attachment; filename="abc.pdf"');
   });
 
   it('ignores a probed type that cannot be sent as a header', async () => {
-    const { headers } = await roundTrip({ name: 'a.bin', contentType: 'text/плain' }, GENERIC);
+    const { headers } = await roundTrip(
+      { name: 'a.bin', contentType: 'text/плain', size: 1 },
+      GENERIC
+    );
     expect(headers['content-type']).toBe('application/octet-stream');
   });
 
@@ -178,40 +185,35 @@ describe('signed attachment download keeps the attachment content type and name'
     });
   });
 
-  // Throttling or an outage can be over by the time the URL is fetched, and here the
-  // redemption gets a fresh token for the account, so even a 401 can pass by then.
+  // The download would run into the same fault, or stream something other than the attachment,
+  // so an unresolved attachment gets no URL (test/attachment-parent-mime.test.ts has the rest).
   it.each([
     ['a 401', new GraphApiError('Microsoft Graph API error: 401 Unauthorized', 401)],
     ['a 429', new GraphApiError('Microsoft Graph API error: 429 Too Many Requests', 429)],
     ['a 503', new GraphApiError('Microsoft Graph API error: 503 Service Unavailable', 503)],
     ['an error not from Graph', new Error('No access token available')],
-  ])('falls back to the old behaviour when the metadata call fails with %s', async (_, error) => {
-    const { headers, reply } = await roundTrip(error, GENERIC);
-    expect(reply).toHaveProperty('downloadUrl');
-    expect(headers['content-type']).toBe('application/octet-stream');
-    expect(headers['content-disposition']).toBe('attachment');
-  });
-
-  it('falls back when Graph reports no usable name, type or size', async () => {
-    const { headers, reply } = await roundTrip(
-      { name: null, contentType: null, size: '52344' },
-      GENERIC
-    );
-    expect(headers['content-type']).toBe('application/octet-stream');
-    expect(headers['content-disposition']).toBe('attachment');
-    expect(reply).not.toHaveProperty('name');
-    expect(reply).not.toHaveProperty('size');
-    expect(reply).not.toHaveProperty('contentType');
+    ['no usable name, type or size', { name: null, contentType: null, size: '52344' }],
+  ])('refuses to mint when the metadata call twice gives %s', async (_, meta) => {
+    const { result, reply, makeRequest } = await mint(meta);
+    expect(result.isError).toBe(true);
+    expect(reply).not.toHaveProperty('downloadUrl');
+    if (meta instanceof Error) expect(reply.error).toContain(meta.message);
+    expect(makeRequest).toHaveBeenCalledTimes(2);
+    expect(store.size()).toBe(0);
   });
 
   it('checks the attachment as the account the URL fetches as', async () => {
     const getTokenForAccount = vi.fn(async (account?: string) =>
       account === 'other@example.com' ? 'OTHER_TOKEN' : 'SERVER_TOKEN'
     );
-    const { reply, makeRequest } = await mint({ name: 'report.pdf' }, MAIL, {
-      auth: { ...authManager, getTokenForAccount },
-      account: 'other@example.com',
-    });
+    const { reply, makeRequest } = await mint(
+      { name: 'report.pdf', contentType: 'application/pdf', size: 1 },
+      MAIL,
+      {
+        auth: { ...authManager, getTokenForAccount },
+        account: 'other@example.com',
+      }
+    );
     expect(getTokenForAccount).toHaveBeenCalledWith('other@example.com');
     expect(makeRequest).toHaveBeenCalledWith(META, { accessToken: 'OTHER_TOKEN' });
     expect(reply).toMatchObject({ name: 'report.pdf' });
