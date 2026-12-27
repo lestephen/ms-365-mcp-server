@@ -30,7 +30,9 @@ describe('a minted ticket is redeemed as the identity that asked', () => {
 
   function ctx(overrides: Record<string, unknown> = {}) {
     return {
-      graphClient: {} as never,
+      graphClient: {
+        makeRequest: async () => ({ name: 'report.pdf', contentType: 'application/pdf', size: 1 }),
+      } as never,
       authManager: {
         isOAuthModeEnabled: () => false,
         isMultiAccount: async () => false,

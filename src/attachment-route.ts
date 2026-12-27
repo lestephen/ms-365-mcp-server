@@ -30,6 +30,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import logger from './logger.js';
 import { describeError, describeUrl } from './lib/log-safe.js';
+import { detectMessageMime } from './lib/message-mime.js';
 import type GraphClient from './graph-client.js';
 import type AuthManager from './auth.js';
 import {
@@ -200,6 +201,8 @@ export function createAttachmentHandler(deps: AttachmentRouteDeps): Handler {
     }
 
     let stream: Awaited<ReturnType<GraphClient['downloadStream']>>;
+    let body: ReadableStream<Uint8Array>;
+    let isParentMessage = false;
     try {
       const accessToken =
         ticket.kind === 'request-token'
@@ -209,6 +212,13 @@ export function createAttachmentHandler(deps: AttachmentRouteDeps): Handler {
       // request-token ticket would fetch as whatever account this server has cached.
       if (!accessToken) throw new Error('No access token for this ticket');
       stream = await graphClient.downloadStream(ticket.target, { accessToken });
+      body = stream.body as ReadableStream<Uint8Array>;
+      // Graph can answer a file attachment with its whole parent message. Checked while the
+      // status can still say so: a caller that trusts the file name saves a corrupt file.
+      if (ticket.rejectMessageMime) {
+        ({ isMessage: isParentMessage, body } = await detectMessageMime(body));
+        isParentMessage ||= /^message\/rfc822\b/i.test(stream.contentType.trim());
+      }
     } catch (error) {
       // The target path is logged; the ticket id and token never are. The path is
       // what an operator needs to diagnose a failure and is not itself a capability --
@@ -217,6 +227,19 @@ export function createAttachmentHandler(deps: AttachmentRouteDeps): Handler {
         `Attachment redemption failed for ${describeUrl(ticket.target)}: ${describeError(error)}`
       );
       res.status(502).type('text/plain').send('Upstream fetch failed');
+      return;
+    }
+    if (isParentMessage) {
+      await body.cancel().catch(() => {});
+      logger.error(
+        `Attachment redemption refused for ${describeUrl(ticket.target)}: Graph answered with the parent message`
+      );
+      res
+        .status(502)
+        .type('text/plain')
+        .send(
+          'Microsoft Graph returned the whole message instead of this attachment. Get a new download URL for this attachment and fetch it again.'
+        );
       return;
     }
 
@@ -250,7 +273,7 @@ export function createAttachmentHandler(deps: AttachmentRouteDeps): Handler {
     res.setHeader('x-content-type-options', 'nosniff');
 
     try {
-      await pipeline(Readable.fromWeb(stream.body as never), res);
+      await pipeline(Readable.fromWeb(body as never), res);
     } catch (error) {
       // Headers are already sent, so there is no status left to change. Destroy
       // rather than end, so the peer sees a truncated transfer instead of a

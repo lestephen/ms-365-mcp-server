@@ -38,6 +38,7 @@ it('keeps native processor continuation and coverage through real single-use URL
     makeRequest: vi.fn(async (_target: string, _options: { accessToken: string }) => ({
       name: 'example.txt',
       contentType: 'text/plain',
+      size: 1,
     })),
     downloadStream: vi.fn(async (_target: string, _options: { accessToken: string }) => {
       const bytes = new TextEncoder().encode(sourceText);

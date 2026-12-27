@@ -49,7 +49,7 @@ it('hands synthetic attachment metadata and a URL to an external reader without 
       })
     )
     .mockResolvedValueOnce(
-      new Response(JSON.stringify({ name: metadata.name, contentType: metadata.contentType }), {
+      new Response(JSON.stringify(metadata), {
         headers: { 'content-type': 'application/json' },
       })
     );
