@@ -1918,7 +1918,8 @@ const MESSAGE_CONTENT_TYPE = /^(?:message|multipart)\//i;
 /**
  * Read the metadata of one attachment, or undefined when it did not resolve: Graph can answer
  * 200 with something else, such as the parent message's MIME. An attached item (an email, event
- * or contact) has a null contentType, and a null name when it has no subject.
+ * or contact) has a null contentType. The name is null for an item with no subject and can be
+ * for a file whose sender gave it none; only an absent name counts as unresolved.
  */
 function readAttachmentMeta(
   meta: Record<string, unknown> | null | undefined
@@ -1930,7 +1931,7 @@ function readAttachmentMeta(
     (odataType === undefined && contentType === null);
   if (typeof size !== 'number') return undefined;
   if (typeof contentType !== 'string' && contentType !== null) return undefined;
-  if (typeof name !== 'string' && !(isItem && name === null)) return undefined;
+  if (typeof name !== 'string' && name !== null) return undefined;
 
   const isMessage =
     isItem ||

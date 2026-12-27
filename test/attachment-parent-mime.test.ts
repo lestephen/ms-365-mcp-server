@@ -145,6 +145,7 @@ describe('minting needs the attachment metadata', () => {
     ['an attached email', ITEM],
     ['an attached email with no subject', { ...ITEM, name: null }],
     ['a file Graph has no type for', { ...FILE, contentType: null }],
+    ['a file with no name', { ...FILE, name: null }],
   ])('mints for %s at the first try', async (_, meta) => {
     const { result, reply, makeRequest } = await mint([meta]);
     expect(result.isError).toBeFalsy();
@@ -225,6 +226,12 @@ describe('redemption refuses the parent message', () => {
     expect(sent.headers).toEqual({});
     expect(written.length).toBe(0);
     expect(cancel).toHaveBeenCalled();
+  });
+
+  it('for a file with no name', async () => {
+    const { sent, written } = await redeem({ ...FILE, name: null }, [MIME, 'more']);
+    expect(sent.status).toBe(502);
+    expect(written.length).toBe(0);
   });
 
   it('on the message/rfc822 content type alone', async () => {
